@@ -50,6 +50,7 @@
 - `Request::try_from` rejects trailing bytes even after a request without a
   body, and can return a different error for malformed input.
 - Reject requests that contain any of the following:
+  - a `Transfer-Encoding` header, including `chunked` and `identity`
   - a repeated `Content-Length`, or one that is not only digits
   - a header name that is empty or not a token, including one with whitespace
     before the colon
@@ -59,6 +60,8 @@
 
 - Deprecated `RequestError::HeadersWithoutPendingRequest` and
   `RequestError::BodyWithoutPendingRequest`. `RequestParser` never returns them.
+- Deprecated `Headers::chunked()`. It always returns `false` because requests
+  with Transfer-Encoding are rejected.
 
 # v0.1.0
 
