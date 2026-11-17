@@ -55,6 +55,7 @@
   are accepted as surrounding whitespace.
 - Reject every Transfer-Encoding request header instead of accepting or ignoring
   transfer codings the parser does not decode.
+- Reject NUL, other C0 controls except HTAB, and DEL in header field values.
 
 ## Deprecated
 

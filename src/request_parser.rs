@@ -427,6 +427,13 @@ mod tests {
                 coding("    identity"),
             ),
             (request_line, "transfer-encoding:", coding("")),
+            (request_line, "X: a\0b", value("X", " a\0b")),
+            (request_line, "Server: a\x01b", value("Server", " a\x01b")),
+            (
+                request_line,
+                "Content-Type: a\x7fb",
+                value("Content-Type", " a\x7fb"),
+            ),
         ] {
             let input = format!("{line}\r\n\r\n");
             let mut parser = RequestParser::new();
@@ -450,7 +457,8 @@ mod tests {
 
         let token = "!#$%&'*+-.^_`|~0123456789AZaz";
         let input = format!(
-            "PUT / HTTP/1.1\r\ncontent-length:  0 \r\n{token}: value\r\nAccept: text/plain\r\n\r\n"
+            "PUT / HTTP/1.1\r\ncontent-length:  0 \r\n{token}: a\tcafé\r\n\
+             Empty:\r\nAccept: text/plain\r\n\r\n"
         );
         let mut parser = RequestParser::new();
         parser.set_payload_max_size(0);
@@ -458,6 +466,7 @@ mod tests {
         assert_eq!(consumed, input.len());
         let request = request.unwrap();
         assert!(request.body.is_none());
-        assert_eq!(request.headers.custom_entries()[token], "value");
+        assert_eq!(request.headers.custom_entries()[token], "a\tcafé");
+        assert_eq!(request.headers.custom_entries()["Empty"], "");
     }
 }
