@@ -141,7 +141,7 @@ impl Headers {
         if header_line.iter().any(|byte| matches!(*byte, CR | LF)) {
             return Err(RequestError::InvalidRequest);
         }
-        // Headers must be ASCII, so also UTF-8 valid.
+        // Field values may contain obs-text, but headers must still be UTF-8 valid.
         match std::str::from_utf8(header_line) {
             Ok(headers_str) => {
                 let Some((name, value)) = headers_str.split_once(':') else {
@@ -151,6 +151,11 @@ impl Headers {
                 };
                 if !is_token(name) {
                     return Err(RequestError::InvalidRequest);
+                }
+                if !is_field_value(value) {
+                    return Err(RequestError::HeaderError(HttpHeaderError::InvalidFormat(
+                        name.to_string(),
+                    )));
                 }
                 let entry = [name, value];
                 if let Ok(head) = Header::try_from(entry[0].as_bytes()) {
@@ -329,6 +334,14 @@ fn is_token(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// Returns `true` if `value` holds only the bytes RFC 9110 section 5.5 allows
+/// in a field value: visible ASCII, SP, HTAB and obs-text (0x80 to 0xff).
+fn is_field_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| matches!(byte, b'\t' | b' '..=b'~' | 0x80..=0xff))
 }
 
 /// Wrapper over supported AcceptEncoding.

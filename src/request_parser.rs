@@ -426,6 +426,7 @@ mod tests {
                 raw.into(),
             ))
         };
+        let control = |name: &str| HeaderError(HttpHeaderError::InvalidFormat(name.into()));
         let coding = |raw: &str| {
             HeaderError(HttpHeaderError::UnsupportedFeature(
                 "transfer-encoding".into(),
@@ -448,7 +449,11 @@ mod tests {
             (request_line, "Content-Length: \t", length(" \t")),
             (request_line, "Content-Length: 0,0", length(" 0,0")),
             (request_line, "Content-Length: \u{a0}0", length(" \u{a0}0")),
-            (request_line, "Content-Length: 0\x0b", length(" 0\x0b")),
+            (
+                request_line,
+                "Content-Length: 0\x0b",
+                control("Content-Length"),
+            ),
             // Too large for a `usize`.
             (
                 request_line,
@@ -462,6 +467,13 @@ mod tests {
                 coding("    identity"),
             ),
             (request_line, "transfer-encoding:", coding("")),
+            (request_line, "X: a\0b", control("X")),
+            (request_line, "Server: a\x01b", control("Server")),
+            (
+                request_line,
+                "Content-Type: a\x7fb",
+                control("Content-Type"),
+            ),
         ] {
             let input = format!("{line}\r\n\r\n");
             let mut parser = RequestParser::new();
@@ -485,7 +497,8 @@ mod tests {
 
         let token = "!#$%&'*+-.^_`|~0123456789AZaz";
         let input = format!(
-            "PUT / HTTP/1.1\r\ncontent-length:  0 \r\n{token}: value\r\nAccept: text/plain\r\n\r\n"
+            "PUT / HTTP/1.1\r\ncontent-length:  0 \r\n{token}: a\tcafé\r\n\
+             Empty:\r\nAccept: text/plain\r\n\r\n"
         );
         let mut parser = RequestParser::new();
         parser.set_payload_max_size(0);
@@ -493,6 +506,7 @@ mod tests {
         assert_eq!(consumed, input.len());
         let request = request.unwrap();
         assert!(request.body.is_none());
-        assert_eq!(request.headers.custom_entries()[token], "value");
+        assert_eq!(request.headers.custom_entries()[token], "a\tcafé");
+        assert_eq!(request.headers.custom_entries()["Empty"], "");
     }
 }
