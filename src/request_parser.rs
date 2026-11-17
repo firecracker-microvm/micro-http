@@ -281,8 +281,8 @@ mod tests {
 
     #[test]
     fn test_incremental_requests() {
-        let headers =
-            "PUT / HTTP/1.1\r\nX-Part: value\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n";
+        let headers = "PUT / HTTP/1.1\r\nX-Part: value\r\n\
+                       content-length: \t0003 \t\r\nExpect: 100-continue\r\n\r\n";
         let long = "a".repeat(3000);
         let next =
             format!("GET /{long} HTTP/1.1\r\nX-Large: {long}\r\nExpect: 100-continue\r\n\r\n");
@@ -386,6 +386,11 @@ mod tests {
 
         let request_line = "PUT / HTTP/1.1\r\n";
         let name = |s: &str| HeaderError(HttpHeaderError::InvalidFormat(s.into()));
+        let with_length = "PUT / HTTP/1.1\r\ncontent-length: 0\r\n";
+        let value = |name: &str, raw: &str| {
+            HeaderError(HttpHeaderError::InvalidValue(name.into(), raw.into()))
+        };
+        let length = |raw: &str| value("Content-Length", raw);
         for (prefix, line, expected) in [
             ("", "PUT /\n HTTP/1.1", InvalidRequest),
             ("", "PUT /\r HTTP/1.1", InvalidRequest),
@@ -396,6 +401,19 @@ mod tests {
             (request_line, "\tX: 0", name("\tX")),
             (request_line, "X(: 0", name("X(")),
             (request_line, "X\u{a0}: 0", name("X\u{a0}")),
+            (with_length, "Content-Length: 0", length(" 0")),
+            (with_length, "Content-Length: 1", length(" 1")),
+            (request_line, "Content-Length: +0", length(" +0")),
+            (request_line, "Content-Length: \t", length(" \t")),
+            (request_line, "Content-Length: 0,0", length(" 0,0")),
+            (request_line, "Content-Length: \u{a0}0", length(" \u{a0}0")),
+            (request_line, "Content-Length: 0\x0b", length(" 0\x0b")),
+            // Too large for a `usize`.
+            (
+                request_line,
+                "Content-Length: 340282366920938463463374607431768211456",
+                length(" 340282366920938463463374607431768211456"),
+            ),
         ] {
             let input = format!("{line}\r\n\r\n");
             let mut parser = RequestParser::new();

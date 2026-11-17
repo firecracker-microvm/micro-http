@@ -51,6 +51,8 @@
 - Reject request and header lines containing bare CR or LF characters.
 - Reject empty or non-token header names, including whitespace before the colon
   and folded header lines.
+- Reject repeated Content-Length headers and non-digit values. Only SP and HTAB
+  are accepted as surrounding whitespace.
 
 ## Deprecated
 
