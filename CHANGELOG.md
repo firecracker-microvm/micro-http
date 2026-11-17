@@ -53,11 +53,15 @@
   and folded header lines.
 - Reject repeated Content-Length headers and non-digit values. Only SP and HTAB
   are accepted as surrounding whitespace.
+- Reject every Transfer-Encoding request header instead of accepting or ignoring
+  transfer codings the parser does not decode.
 
 ## Deprecated
 
 - Deprecated `RequestError::HeadersWithoutPendingRequest` and
   `RequestError::BodyWithoutPendingRequest`. `RequestParser` never returns them.
+- Deprecated `Headers::chunked()`. It always returns `false` because requests
+  with Transfer-Encoding are rejected.
 
 # v0.1.0
 

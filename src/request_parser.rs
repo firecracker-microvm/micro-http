@@ -391,6 +391,12 @@ mod tests {
             HeaderError(HttpHeaderError::InvalidValue(name.into(), raw.into()))
         };
         let length = |raw: &str| value("Content-Length", raw);
+        let coding = |raw: &str| {
+            HeaderError(HttpHeaderError::UnsupportedFeature(
+                "transfer-encoding".into(),
+                raw.into(),
+            ))
+        };
         for (prefix, line, expected) in [
             ("", "PUT /\n HTTP/1.1", InvalidRequest),
             ("", "PUT /\r HTTP/1.1", InvalidRequest),
@@ -414,6 +420,13 @@ mod tests {
                 "Content-Length: 340282366920938463463374607431768211456",
                 length(" 340282366920938463463374607431768211456"),
             ),
+            (with_length, "transfer-encoding:chunked", coding("chunked")),
+            (
+                request_line,
+                "transfer-encoding:    identity",
+                coding("    identity"),
+            ),
+            (request_line, "transfer-encoding:", coding("")),
         ] {
             let input = format!("{line}\r\n\r\n");
             let mut parser = RequestParser::new();
