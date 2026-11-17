@@ -49,6 +49,8 @@
   returns `RequestParser` errors for malformed requests, including short request
   lines, non-UTF-8 headers, and malformed headers before a missing terminator.
 - Reject request and header lines containing bare CR or LF characters.
+- Reject empty or non-token header names, including whitespace before the colon
+  and folded header lines.
 
 ## Deprecated
 
