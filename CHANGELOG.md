@@ -55,6 +55,7 @@
   - a header name that is empty or not a token, including one with whitespace
     before the colon
   - a bare CR or LF in the request line or a header
+  - an ASCII control character in a header value, except HTAB
 
 ## Deprecated
 
