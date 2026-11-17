@@ -424,6 +424,11 @@ mod tests {
             ("", "PUT /\r HTTP/1.1", InvalidRequest),
             (request_line, "X: a\nb", InvalidRequest),
             (request_line, "X: a\rb", InvalidRequest),
+            (request_line, ": 0", InvalidRequest),
+            (request_line, "Content-Length : 0", InvalidRequest),
+            (request_line, "\tX: 0", InvalidRequest),
+            (request_line, "X(: 0", InvalidRequest),
+            (request_line, "X\u{a0}: 0", InvalidRequest),
         ] {
             let input = format!("{line}\r\n\r\n");
             let mut parser = RequestParser::new();
@@ -445,12 +450,16 @@ mod tests {
             }
         }
 
-        let input =
-            b"PUT / HTTP/1.1\r\ncontent-length:  0 \r\nX-Ttl: 60\r\nAccept: text/plain\r\n\r\n";
+        let token = "!#$%&'*+-.^_`|~0123456789AZaz";
+        let input = format!(
+            "PUT / HTTP/1.1\r\ncontent-length:  0 \r\n{token}: value\r\nAccept: text/plain\r\n\r\n"
+        );
         let mut parser = RequestParser::new();
         parser.set_payload_max_size(0);
-        let (consumed, request) = parser.parse(input).unwrap();
+        let (consumed, request) = parser.parse(input.as_bytes()).unwrap();
         assert_eq!(consumed, input.len());
-        assert!(request.unwrap().body.is_none());
+        let request = request.unwrap();
+        assert!(request.body.is_none());
+        assert_eq!(request.headers.custom_entries()[token], "value");
     }
 }
