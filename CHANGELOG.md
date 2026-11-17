@@ -50,6 +50,7 @@
 - `Request::try_from` rejects trailing bytes even after a request without a
   body, and can return a different error for malformed input.
 - Reject requests that contain any of the following:
+  - a repeated `Content-Length`, or one that is not only digits
   - a header name that is empty or not a token, including one with whitespace
     before the colon
   - a bare CR or LF in the request line or a header
