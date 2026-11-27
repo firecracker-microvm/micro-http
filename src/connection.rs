@@ -162,16 +162,55 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
             match self.state {
                 ConnectionState::WaitingForRequestLine => {
                     if !self.parse_request_line(&mut line_start_index, end_cursor)? {
+                        // The request line is longer than BUFFER_SIZE bytes, so the request is invalid.
+                        if end_cursor == BUFFER_SIZE && line_start_index == 0 {
+                            return Err(ConnectionError::ParseError(RequestError::InvalidRequest));
+                        } else {
+                            // Move the incomplete request line to the beginning of the buffer and wait
+                            // for the next `try_read` call to complete it.
+                            // This can only happen if another request was sent before this one, as the
+                            // limit for the length of a request line in this implementation is 1024 bytes.
+                            self.shift_buffer_left(line_start_index, end_cursor)
+                                .map_err(ConnectionError::ParseError)?;
+                        }
                         return Ok(());
                     }
                 }
                 ConnectionState::WaitingForHeaders => {
                     if !self.parse_headers(&mut line_start_index, end_cursor)? {
+                        // If we have parsed BUFFER_SIZE bytes and still haven't found the header
+                        // line end sequence.
+                        if line_start_index == 0 && end_cursor == BUFFER_SIZE {
+                            // Header line is longer than BUFFER_SIZE bytes, so it is invalid.
+                            let utf8_string = String::from_utf8_lossy(&self.buffer);
+                            return Err(ConnectionError::ParseError(RequestError::HeaderError(
+                                HttpHeaderError::SizeLimitExceeded(utf8_string.to_string()),
+                            )));
+                        }
+                        // Move the incomplete header line from the end of the buffer to
+                        // the beginning, so that we can append the rest of the line and
+                        // parse it in the next `try_read` call.
+                        self.shift_buffer_left(line_start_index, end_cursor)
+                            .map_err(ConnectionError::ParseError)?;
                         return Ok(());
+                    }
+                    if matches!(self.state, ConnectionState::WaitingForBody) {
+                        let request = self.pending_request.as_ref().unwrap();
+                        if request.headers.expect() {
+                            // Send expect.
+                            let expect_response =
+                                Response::new(request.http_version(), StatusCode::Continue);
+                            self.response_queue.push_back(expect_response);
+                        }
                     }
                 }
                 ConnectionState::WaitingForBody => {
                     if !self.parse_body(&mut line_start_index, end_cursor)? {
+                        // Clear the buffer and reset the starting index.
+                        for i in 0..BUFFER_SIZE {
+                            self.buffer[i] = 0;
+                        }
+                        self.read_cursor = 0;
                         return Ok(());
                     }
                 }
@@ -258,7 +297,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
     /// Returns `false` if there are no more bytes to be parsed in the buffer.
     ///
     /// # Errors
-    /// `ParseError` is returned if unable to parse request line or line longer than BUFFER_SIZE.
+    /// `ParseError` is returned if unable to parse request line or the indices are out of bounds.
     fn parse_request_line(
         &mut self,
         start: &mut usize,
@@ -294,20 +333,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
                 self.state = ConnectionState::WaitingForHeaders;
                 Ok(true)
             }
-            None => {
-                // The request line is longer than BUFFER_SIZE bytes, so the request is invalid.
-                if end == BUFFER_SIZE && *start == 0 {
-                    return Err(ConnectionError::ParseError(RequestError::InvalidRequest));
-                } else {
-                    // Move the incomplete request line to the beginning of the buffer and wait
-                    // for the next `try_read` call to complete it.
-                    // This can only happen if another request was sent before this one, as the
-                    // limit for the length of a request line in this implementation is 1024 bytes.
-                    self.shift_buffer_left(*start, end)
-                        .map_err(ConnectionError::ParseError)?;
-                }
-                Ok(false)
-            }
+            None => Ok(false),
         }
     }
 
@@ -315,7 +341,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
     /// Returns `false` if there are no more bytes to be parsed in the buffer.
     ///
     /// # Errors
-    /// `ParseError` is returned if unable to parse header or line longer than BUFFER_SIZE.
+    /// `ParseError` is returned if unable to parse header or the indices are out of bounds.
     fn parse_headers(
         &mut self,
         line_start_index: &mut usize,
@@ -355,13 +381,6 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
                             ),
                         ));
                     }
-                    if request.headers.expect() {
-                        // Send expect.
-                        let expect_response =
-                            Response::new(request.http_version(), StatusCode::Continue);
-                        self.response_queue.push_back(expect_response);
-                    }
-
                     self.body_bytes_to_be_read = request.headers.content_length();
                     request.body = Some(Body::new(vec![]));
                     self.state = ConnectionState::WaitingForBody;
@@ -407,23 +426,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
                 Ok(true)
             }
             // If we have an incomplete header line.
-            None => {
-                // If we have parsed BUFFER_SIZE bytes and still haven't found the header
-                // line end sequence.
-                if *line_start_index == 0 && end_cursor == BUFFER_SIZE {
-                    // Header line is longer than BUFFER_SIZE bytes, so it is invalid.
-                    let utf8_string = String::from_utf8_lossy(&self.buffer);
-                    return Err(ConnectionError::ParseError(RequestError::HeaderError(
-                        HttpHeaderError::SizeLimitExceeded(utf8_string.to_string()),
-                    )));
-                }
-                // Move the incomplete header line from the end of the buffer to
-                // the beginning, so that we can append the rest of the line and
-                // parse it in the next `try_read` call.
-                self.shift_buffer_left(*line_start_index, end_cursor)
-                    .map_err(ConnectionError::ParseError)?;
-                Ok(false)
-            }
+            None => Ok(false),
         }
     }
 
@@ -453,12 +456,6 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
                 .extend_from_slice(&self.buffer[*line_start_index..end_cursor]);
             // Safe to subtract directly as the `if` condition prevents underflow.
             self.body_bytes_to_be_read -= start_to_end;
-
-            // Clear the buffer and reset the starting index.
-            for i in 0..BUFFER_SIZE {
-                self.buffer[i] = 0;
-            }
-            self.read_cursor = 0;
 
             return Ok(false);
         }
@@ -1211,12 +1208,6 @@ mod tests {
         assert_eq!(
             conn.parse_request_line(&mut 1, 0).unwrap_err(),
             ConnectionError::ParseError(RequestError::Underflow)
-        );
-
-        // Error case: the request line is longer than BUFFER_SIZE.
-        assert_eq!(
-            conn.parse_request_line(&mut 0, BUFFER_SIZE).unwrap_err(),
-            ConnectionError::ParseError(RequestError::InvalidRequest)
         );
 
         // OK case.
