@@ -45,6 +45,9 @@
   `Connection: close` and then closes the connection. It used to keep the
   connection open. Responses that are provided afterwards for earlier requests
   on that connection are dropped.
+- `Request::try_from` rejects trailing bytes even after a bodyless request and
+  returns `RequestParser` errors for malformed requests, including short request
+  lines, non-UTF-8 headers, and malformed headers before a missing terminator.
 
 ## Deprecated
 
