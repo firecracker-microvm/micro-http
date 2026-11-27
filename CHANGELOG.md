@@ -44,6 +44,8 @@
 - `HttpServer` now calls `shutdown(2)` on a connection that it closes after a
   parse error. Users that restrict system calls, for example with seccomp, must
   allow it.
+- `Request::try_from` rejects trailing bytes even after a request without a
+  body, and can return a different error for malformed input.
 
 ## Deprecated
 
