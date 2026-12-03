@@ -7,6 +7,9 @@
   `common::RequestError`, `request::Uri`, `request::RequestLine`, `response::StatusCode`,
   `response::ResponseHeaders`
 - Allowed to set custom headers in HTTP responses.
+- Added `RequestParser` for incremental parsing from caller-owned buffers, and
+  `RequestParser::parse_complete` for parsing a buffer that holds exactly one
+  complete request.
 
 ## Changed
 
