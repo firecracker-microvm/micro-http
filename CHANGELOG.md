@@ -56,6 +56,9 @@
 - Reject every Transfer-Encoding request header instead of accepting or ignoring
   transfer codings the parser does not decode.
 - Reject NUL, other C0 controls except HTAB, and DEL in header field values.
+- Trim only SP and HTAB around header field values and `Accept-Encoding` list
+  members. Other whitespace, such as NBSP, is now part of the value.
+  `MediaType::try_from` and `Encoding::try_from` still trim all whitespace.
 
 ## Deprecated
 
