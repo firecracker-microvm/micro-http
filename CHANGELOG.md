@@ -15,6 +15,9 @@
 - Always set 'Content-Length' in non-100/204 responses regardless of whether the
   body is empty. Otherwise, the client waits for the server to close the
   connection or for timeout to occur.
+- `HttpConnection::try_write` no longer moves the bytes that are left to send
+  after a partial write, which made the cost of sending a response grow with
+  the square of its size.
 
 # v0.1.0
 

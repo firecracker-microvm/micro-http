@@ -26,6 +26,43 @@ enum ConnectionState {
     RequestReady,
 }
 
+/// A response of which a part may already have been written to the stream.
+struct OutgoingResponse {
+    /// The response in the form in which it is sent.
+    buffer: Vec<u8>,
+    /// How many bytes of `buffer` the stream has accepted.
+    bytes_written: usize,
+}
+
+impl OutgoingResponse {
+    fn new(response: Response) -> Result<Self, std::io::Error> {
+        let mut buffer = Vec::new();
+        response.write_all(&mut buffer)?;
+        Ok(Self {
+            buffer,
+            bytes_written: 0,
+        })
+    }
+
+    /// Returns the bytes that are left to send. They stay where they are in `buffer`:
+    /// removing the bytes that were sent would move all of these on each partial
+    /// write.
+    fn unsent(&self) -> &[u8] {
+        &self.buffer[self.bytes_written..]
+    }
+
+    /// Records that the stream accepted the first `count` bytes of `unsent`. Returns
+    /// `true` if this completes the response.
+    fn advance(&mut self, count: usize) -> bool {
+        assert!(
+            count <= self.unsent().len(),
+            "the stream reported more bytes than it was given"
+        );
+        self.bytes_written += count;
+        self.bytes_written == self.buffer.len()
+    }
+}
+
 /// A wrapper over a HTTP Connection.
 pub struct HttpConnection<T> {
     /// A partial request that is still being received.
@@ -51,9 +88,8 @@ pub struct HttpConnection<T> {
     parsed_requests: VecDeque<Request>,
     /// A queue of requests that are waiting to be sent.
     response_queue: VecDeque<Response>,
-    /// A buffer containing the bytes of a response that is currently
-    /// being sent.
-    response_buffer: Option<Vec<u8>>,
+    /// The response that is currently being sent.
+    outgoing_response: Option<OutgoingResponse>,
     /// The list of files that has been received and which must be associated
     /// with the pending request.
     files: Vec<File>,
@@ -74,7 +110,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
             body_bytes_to_be_read: 0,
             parsed_requests: VecDeque::new(),
             response_queue: VecDeque::new(),
-            response_buffer: None,
+            outgoing_response: None,
             files: Vec::new(),
             payload_max_size: MAX_PAYLOAD_SIZE,
         }
@@ -453,31 +489,23 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
     /// `InvalidWrite` is returned when trying to write on a connection with an
     /// empty outgoing buffer.
     pub fn try_write(&mut self) -> Result<(), ConnectionError> {
-        if self.response_buffer.is_none() {
-            if let Some(response) = self.response_queue.pop_front() {
-                let mut response_buffer_vec: Vec<u8> = Vec::new();
-                response
-                    .write_all(&mut response_buffer_vec)
-                    .map_err(ConnectionError::StreamWriteError)?;
-                self.response_buffer = Some(response_buffer_vec);
-            } else {
-                return Err(ConnectionError::InvalidWrite);
-            }
+        if self.outgoing_response.is_none() {
+            let response = self
+                .response_queue
+                .pop_front()
+                .ok_or(ConnectionError::InvalidWrite)?;
+            self.outgoing_response =
+                Some(OutgoingResponse::new(response).map_err(ConnectionError::StreamWriteError)?);
         }
 
         let mut response_fully_written = false;
         let mut connection_closed = false;
 
-        if let Some(response_buffer_vec) = self.response_buffer.as_mut() {
-            let bytes_to_be_written = response_buffer_vec.len();
-            match self.stream.write(response_buffer_vec.as_slice()) {
+        if let Some(outgoing_response) = self.outgoing_response.as_mut() {
+            match self.stream.write(outgoing_response.unsent()) {
                 Ok(0) => connection_closed = true,
                 Ok(bytes_written) => {
-                    if bytes_written != bytes_to_be_written {
-                        response_buffer_vec.drain(..bytes_written);
-                    } else {
-                        response_fully_written = true;
-                    }
+                    response_fully_written = outgoing_response.advance(bytes_written);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => connection_closed = true,
@@ -488,7 +516,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
             self.clear_write_buffer();
             return Err(ConnectionError::ConnectionClosed);
         } else if response_fully_written {
-            self.response_buffer.take();
+            self.outgoing_response.take();
         }
 
         Ok(())
@@ -497,7 +525,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
     /// Discards all pending writes from the connection.
     pub fn clear_write_buffer(&mut self) {
         self.response_queue.clear();
-        self.response_buffer.take();
+        self.outgoing_response.take();
     }
 
     /// Send a response back to the source of a request.
@@ -546,7 +574,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
 
     /// Returns `true` if there are bytes waiting to be written into the stream.
     pub fn pending_write(&self) -> bool {
-        self.response_buffer.is_some() || !self.response_queue.is_empty()
+        self.outgoing_response.is_some() || !self.response_queue.is_empty()
     }
 }
 
@@ -1297,6 +1325,8 @@ mod tests {
         script: VecDeque<WriteStep>,
         received: Vec<u8>,
         write_calls: usize,
+        /// The address of the buffer that the last write was given.
+        last_write_addr: usize,
     }
 
     impl MockStream {
@@ -1305,6 +1335,7 @@ mod tests {
                 script: script.iter().copied().collect(),
                 received: Vec::new(),
                 write_calls: 0,
+                last_write_addr: 0,
             }
         }
 
@@ -1329,6 +1360,7 @@ mod tests {
 
     impl Write for MockStream {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.last_write_addr = buf.as_ptr() as usize;
             let count = self.next_limit()?.min(buf.len());
             self.received.extend_from_slice(&buf[..count]);
             Ok(count)
@@ -1382,8 +1414,8 @@ mod tests {
         assert_eq!(conn.stream.write_calls, 0);
     }
 
-    // A `try_write` call performs exactly one write on the stream: a partial write is
-    // completed by later calls.
+    // A `try_write` call performs exactly one write on the stream, and the write that
+    // follows a partial one starts at the first unsent byte, which has not moved.
     #[test]
     fn test_try_write_one_write_per_call() {
         // A response that the stream accepts in full is sent by a single `try_write`
@@ -1407,7 +1439,10 @@ mod tests {
         assert!(conn.pending_write());
         assert_eq!(conn.stream.write_calls, 1);
         assert_eq!(conn.stream.received, expected[..7]);
+        let first_write_addr = conn.stream.last_write_addr;
         conn.try_write().unwrap();
+        // The bytes that were left to send are written from where they were.
+        assert_eq!(conn.stream.last_write_addr, first_write_addr + 7);
         assert!(!conn.pending_write());
         assert_eq!(conn.stream.write_calls, 2);
         assert_eq!(conn.stream.received, expected);
