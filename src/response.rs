@@ -357,23 +357,25 @@ impl Response {
         self.headers.allow.push(method);
     }
 
-    fn write_body<T: Write>(&self, mut buf: T) -> Result<(), WriteError> {
-        if let Some(ref body) = self.body {
-            buf.write_all(body.raw())?;
-        }
-        Ok(())
+    /// Writes the status line and the headers of the `Response` to the specified `buf`,
+    /// that is everything that precedes the body.
+    pub(crate) fn write_head<T: Write>(&self, mut buf: &mut T) -> Result<(), WriteError> {
+        self.status_line.write_all(&mut buf)?;
+        self.headers.write_all(&mut buf)
+    }
+
+    /// Returns the bytes of the body, which are none if the `Response` has no body.
+    pub(crate) fn body_bytes(&self) -> &[u8] {
+        self.body.as_ref().map_or(&[], Body::raw)
     }
 
     /// Writes the content of the `Response` to the specified `buf`.
     ///
     /// # Errors
     /// Returns an error when the buffer is not large enough.
-    pub fn write_all<T: Write>(&self, mut buf: &mut T) -> Result<(), WriteError> {
-        self.status_line.write_all(&mut buf)?;
-        self.headers.write_all(&mut buf)?;
-        self.write_body(&mut buf)?;
-
-        Ok(())
+    pub fn write_all<T: Write>(&self, buf: &mut T) -> Result<(), WriteError> {
+        self.write_head(buf)?;
+        buf.write_all(self.body_bytes())
     }
 
     /// Returns the Status Code of the Response.

@@ -1377,7 +1377,9 @@ mod tests {
 
     // The number of bytes that precede the body in a serialized response.
     fn head_len(response: &Response) -> usize {
-        serialize(response).len() - response.body().map_or(0, |body| body.len())
+        let mut head = Vec::new();
+        response.write_head(&mut head).unwrap();
+        head.len()
     }
 
     // Calls `try_write` until nothing is pending and returns the number of calls.
