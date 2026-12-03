@@ -1165,4 +1165,63 @@ mod tests {
             "Expected shutdown event, instead got {res:?}"
         );
     }
+
+    #[test]
+    fn test_large_response_body() {
+        // A response that is much larger than what the socket buffers: the server can
+        // only send it as the client reads it, with several writes.
+        // The client must receive every byte of it, in order.
+        const BODY_LEN: usize = 3 << 20;
+        let path_to_socket = get_temp_socket_file();
+
+        let mut server = HttpServer::new(path_to_socket.as_path()).unwrap();
+        server.start_server().unwrap();
+
+        let mut socket = UnixStream::connect(path_to_socket.as_path()).unwrap();
+        assert!(server.requests().unwrap().is_empty());
+        socket
+            .write_all(b"GET /machine-config HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut req_vec = server.requests().unwrap();
+        let server_request = req_vec.remove(0);
+
+        let body: Vec<u8> = (0..BODY_LEN).map(|i| (i % 251) as u8).collect();
+        let new_response = || {
+            let mut response = Response::new(Version::Http11, StatusCode::OK);
+            response.set_body(Body::new(body.clone()));
+            response
+        };
+        let mut expected = Vec::new();
+        new_response().write_all(&mut expected).unwrap();
+        server
+            .respond(server_request.process(|_request| new_response()))
+            .unwrap();
+
+        let client = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            socket.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        // Serve the connection until the response is sent, then close it. The
+        // deadline bounds the loop: the client keeps reading, so the socket stays
+        // writable and the level-triggered epoll keeps waking `requests`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while server
+            .connections
+            .values()
+            .any(|connection| connection.state == ClientConnectionState::AwaitingOutgoing)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the response was not fully sent in time"
+            );
+            assert!(server.requests().unwrap().is_empty());
+        }
+        drop(server);
+
+        let received = client.join().unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert!(received == expected);
+    }
 }
