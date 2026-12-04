@@ -49,6 +49,8 @@
   allow it.
 - `Request::try_from` rejects trailing bytes even after a request without a
   body, and can return a different error for malformed input.
+- Reject requests that contain any of the following:
+  - a bare CR or LF in the request line or a header
 
 ## Deprecated
 
