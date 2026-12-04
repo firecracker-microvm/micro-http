@@ -34,6 +34,11 @@
   now accepted no sooner than on the call after the one that completes the
   status line and the headers.
 
+## Deprecated
+
+- Deprecated `RequestError::HeadersWithoutPendingRequest` and
+  `RequestError::BodyWithoutPendingRequest`. `RequestParser` never returns them.
+
 # v0.1.0
 
 - micro-http v0.1.0 first release.
