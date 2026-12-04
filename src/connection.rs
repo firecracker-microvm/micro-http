@@ -26,6 +26,43 @@ enum ConnectionState {
     RequestReady,
 }
 
+/// A response of which a part may already have been written to the stream.
+struct OutgoingResponse {
+    /// The response in the form in which it is sent.
+    buffer: Vec<u8>,
+    /// How many bytes of `buffer` the stream has accepted.
+    bytes_written: usize,
+}
+
+impl OutgoingResponse {
+    fn new(response: Response) -> Result<Self, std::io::Error> {
+        let mut buffer = Vec::new();
+        response.write_all(&mut buffer)?;
+        Ok(Self {
+            buffer,
+            bytes_written: 0,
+        })
+    }
+
+    /// Returns the bytes that are left to send. They stay where they are in `buffer`:
+    /// removing the bytes that were sent would move all of these on each partial
+    /// write.
+    fn unsent(&self) -> &[u8] {
+        &self.buffer[self.bytes_written..]
+    }
+
+    /// Records that the stream accepted the first `count` bytes of `unsent`. Returns
+    /// `true` if this completes the response.
+    fn advance(&mut self, count: usize) -> bool {
+        assert!(
+            count <= self.unsent().len(),
+            "the stream reported more bytes than it was given"
+        );
+        self.bytes_written += count;
+        self.bytes_written == self.buffer.len()
+    }
+}
+
 /// A wrapper over a HTTP Connection.
 pub struct HttpConnection<T> {
     /// A partial request that is still being received.
@@ -51,9 +88,8 @@ pub struct HttpConnection<T> {
     parsed_requests: VecDeque<Request>,
     /// A queue of requests that are waiting to be sent.
     response_queue: VecDeque<Response>,
-    /// A buffer containing the bytes of a response that is currently
-    /// being sent.
-    response_buffer: Option<Vec<u8>>,
+    /// The response that is currently being sent.
+    outgoing_response: Option<OutgoingResponse>,
     /// The list of files that has been received and which must be associated
     /// with the pending request.
     files: Vec<File>,
@@ -74,7 +110,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
             body_bytes_to_be_read: 0,
             parsed_requests: VecDeque::new(),
             response_queue: VecDeque::new(),
-            response_buffer: None,
+            outgoing_response: None,
             files: Vec::new(),
             payload_max_size: MAX_PAYLOAD_SIZE,
         }
@@ -453,31 +489,23 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
     /// `InvalidWrite` is returned when trying to write on a connection with an
     /// empty outgoing buffer.
     pub fn try_write(&mut self) -> Result<(), ConnectionError> {
-        if self.response_buffer.is_none() {
-            if let Some(response) = self.response_queue.pop_front() {
-                let mut response_buffer_vec: Vec<u8> = Vec::new();
-                response
-                    .write_all(&mut response_buffer_vec)
-                    .map_err(ConnectionError::StreamWriteError)?;
-                self.response_buffer = Some(response_buffer_vec);
-            } else {
-                return Err(ConnectionError::InvalidWrite);
-            }
+        if self.outgoing_response.is_none() {
+            let response = self
+                .response_queue
+                .pop_front()
+                .ok_or(ConnectionError::InvalidWrite)?;
+            self.outgoing_response =
+                Some(OutgoingResponse::new(response).map_err(ConnectionError::StreamWriteError)?);
         }
 
         let mut response_fully_written = false;
         let mut connection_closed = false;
 
-        if let Some(response_buffer_vec) = self.response_buffer.as_mut() {
-            let bytes_to_be_written = response_buffer_vec.len();
-            match self.stream.write(response_buffer_vec.as_slice()) {
+        if let Some(outgoing_response) = self.outgoing_response.as_mut() {
+            match self.stream.write(outgoing_response.unsent()) {
                 Ok(0) => connection_closed = true,
                 Ok(bytes_written) => {
-                    if bytes_written != bytes_to_be_written {
-                        response_buffer_vec.drain(..bytes_written);
-                    } else {
-                        response_fully_written = true;
-                    }
+                    response_fully_written = outgoing_response.advance(bytes_written);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => connection_closed = true,
@@ -488,7 +516,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
             self.clear_write_buffer();
             return Err(ConnectionError::ConnectionClosed);
         } else if response_fully_written {
-            self.response_buffer.take();
+            self.outgoing_response.take();
         }
 
         Ok(())
@@ -497,7 +525,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
     /// Discards all pending writes from the connection.
     pub fn clear_write_buffer(&mut self) {
         self.response_queue.clear();
-        self.response_buffer.take();
+        self.outgoing_response.take();
     }
 
     /// Send a response back to the source of a request.
@@ -546,7 +574,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
 
     /// Returns `true` if there are bytes waiting to be written into the stream.
     pub fn pending_write(&self) -> bool {
-        self.response_buffer.is_some() || !self.response_queue.is_empty()
+        self.outgoing_response.is_some() || !self.response_queue.is_empty()
     }
 }
 
@@ -1274,5 +1302,319 @@ mod tests {
         // OK case.
         conn.body_vec.clear();
         assert_eq!(conn.parse_body(&mut 0, BUFFER_SIZE), Ok(true));
+    }
+
+    /// What a `MockStream` does when it is asked to write.
+    #[derive(Clone, Copy)]
+    enum WriteStep {
+        /// Accept at most this many bytes.
+        Accept(usize),
+        /// Fail with `ErrorKind::Interrupted`.
+        Interrupted,
+        /// Report that zero bytes were written.
+        Zero,
+        /// Fail with `ErrorKind::BrokenPipe`.
+        Broken,
+        /// Fail with `ErrorKind::WouldBlock`.
+        WouldBlock,
+    }
+
+    /// A stream that records what is written to it and that lets a test decide the
+    /// outcome of each write. Once the script is consumed, writes accept everything.
+    struct MockStream {
+        script: VecDeque<WriteStep>,
+        received: Vec<u8>,
+        write_calls: usize,
+        /// The address of the buffer that the last write was given.
+        last_write_addr: usize,
+    }
+
+    impl MockStream {
+        fn new(script: &[WriteStep]) -> Self {
+            Self {
+                script: script.iter().copied().collect(),
+                received: Vec::new(),
+                write_calls: 0,
+                last_write_addr: 0,
+            }
+        }
+
+        fn next_limit(&mut self) -> std::io::Result<usize> {
+            self.write_calls += 1;
+            match self.script.pop_front() {
+                None => Ok(usize::MAX),
+                Some(WriteStep::Accept(limit)) => Ok(limit),
+                Some(WriteStep::Interrupted) => Err(std::io::ErrorKind::Interrupted.into()),
+                Some(WriteStep::Zero) => Ok(0),
+                Some(WriteStep::Broken) => Err(std::io::ErrorKind::BrokenPipe.into()),
+                Some(WriteStep::WouldBlock) => Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        }
+    }
+
+    impl Read for MockStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.last_write_addr = buf.as_ptr() as usize;
+            let count = self.next_limit()?.min(buf.len());
+            self.received.extend_from_slice(&buf[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ScmSocket for MockStream {
+        fn socket_fd(&self) -> std::os::unix::io::RawFd {
+            -1
+        }
+    }
+
+    fn response_with_body(body: &[u8]) -> Response {
+        let mut response = Response::new(Version::Http11, StatusCode::OK);
+        response.set_body(Body::new(body.to_vec()));
+        response
+    }
+
+    fn serialize(response: &Response) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        response.write_all(&mut bytes).unwrap();
+        bytes
+    }
+
+    // The number of bytes that precede the body in a serialized response.
+    fn head_len(response: &Response) -> usize {
+        serialize(response).len() - response.body().map_or(0, |body| body.len())
+    }
+
+    // Calls `try_write` until nothing is pending and returns the number of calls.
+    fn write_until_done<T: Read + Write + ScmSocket>(conn: &mut HttpConnection<T>) -> usize {
+        let mut calls = 0;
+        while conn.pending_write() {
+            conn.try_write().unwrap();
+            calls += 1;
+        }
+        calls
+    }
+
+    // Calling `try_write` with nothing queued is an `InvalidWrite` and does not touch
+    // the stream.
+    #[test]
+    fn test_try_write_nothing_to_write() {
+        let mut conn = HttpConnection::new(MockStream::new(&[]));
+        assert!(!conn.pending_write());
+        assert_eq!(conn.try_write().unwrap_err(), ConnectionError::InvalidWrite);
+        assert_eq!(conn.stream.write_calls, 0);
+    }
+
+    // A `try_write` call performs exactly one write on the stream, and the write that
+    // follows a partial one starts at the first unsent byte, which has not moved.
+    #[test]
+    fn test_try_write_one_write_per_call() {
+        // A response that the stream accepts in full is sent by a single `try_write`
+        // call, which performs a single write on the stream.
+        let response = response_with_body(b"0123456789");
+        let expected = serialize(&response);
+
+        let mut conn = HttpConnection::new(MockStream::new(&[]));
+        conn.enqueue_response(response);
+        assert!(conn.pending_write());
+        conn.try_write().unwrap();
+        assert!(!conn.pending_write());
+        assert_eq!(conn.stream.write_calls, 1);
+        assert_eq!(conn.stream.received, expected);
+
+        // A partial write is not retried by the same call.
+        let response = response_with_body(b"0123456789");
+        let mut conn = HttpConnection::new(MockStream::new(&[WriteStep::Accept(7)]));
+        conn.enqueue_response(response);
+        conn.try_write().unwrap();
+        assert!(conn.pending_write());
+        assert_eq!(conn.stream.write_calls, 1);
+        assert_eq!(conn.stream.received, expected[..7]);
+        let first_write_addr = conn.stream.last_write_addr;
+        conn.try_write().unwrap();
+        // The bytes that were left to send are written from where they were.
+        assert_eq!(conn.stream.last_write_addr, first_write_addr + 7);
+        assert!(!conn.pending_write());
+        assert_eq!(conn.stream.write_calls, 2);
+        assert_eq!(conn.stream.received, expected);
+    }
+
+    // Whatever number of bytes the stream accepts per write, it receives the response
+    // once and in order, in the fewest calls that this allows.
+    #[test]
+    fn test_try_write_partial_writes() {
+        let body: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let response = response_with_body(&body);
+        let expected = serialize(&response);
+
+        // A stream that accepts a fixed number of bytes per write, for each size
+        // between one byte and more than the whole response.
+        for chunk in 1..=expected.len() + 1 {
+            let script = vec![WriteStep::Accept(chunk); expected.len()];
+            let mut conn = HttpConnection::new(MockStream::new(&script));
+            conn.enqueue_response(response_with_body(&body));
+            let calls = write_until_done(&mut conn);
+            assert_eq!(calls, expected.len().div_ceil(chunk), "chunk size {chunk}");
+            assert_eq!(conn.stream.write_calls, calls, "chunk size {chunk}");
+            assert_eq!(conn.stream.received, expected, "chunk size {chunk}");
+        }
+    }
+
+    // An interrupted write is retried by the next call: it is not an error, and no
+    // byte is lost or sent twice.
+    #[test]
+    fn test_try_write_interrupted() {
+        let response = response_with_body(b"0123456789");
+        let expected = serialize(&response);
+        let head_len = head_len(&response);
+
+        // An interrupted write is not an error and it does not lose or repeat any byte,
+        // be it the first write of a response or one after a partial write.
+        let mut conn = HttpConnection::new(MockStream::new(&[
+            WriteStep::Interrupted,
+            WriteStep::Accept(head_len - 3),
+            WriteStep::Interrupted,
+            WriteStep::Accept(5),
+            WriteStep::Interrupted,
+        ]));
+        conn.enqueue_response(response);
+        conn.try_write().unwrap();
+        assert!(conn.pending_write());
+        assert!(conn.stream.received.is_empty());
+        conn.try_write().unwrap();
+        conn.try_write().unwrap();
+        assert!(conn.pending_write());
+        assert_eq!(conn.stream.received, expected[..head_len - 3]);
+        conn.try_write().unwrap();
+        conn.try_write().unwrap();
+        assert!(conn.pending_write());
+        assert_eq!(conn.stream.received, expected[..head_len + 2]);
+        conn.try_write().unwrap();
+        assert!(!conn.pending_write());
+        assert_eq!(conn.stream.received, expected);
+        assert_eq!(conn.stream.write_calls, 6);
+    }
+
+    // A write that fails, accepts nothing or would block ends the connection: the
+    // response being sent and the queued ones are dropped, however much was sent.
+    #[test]
+    fn test_try_write_connection_closed() {
+        let body = [b'x'; 64];
+        let head_len = head_len(&response_with_body(&body));
+
+        // The stream fails or accepts nothing: before anything was sent, inside the
+        // headers, at the boundary between the headers and the body, inside the body.
+        // A stream that would block is handled like one that failed: the caller is
+        // expected to call `try_write` only when the stream is writable.
+        for failure in [WriteStep::Zero, WriteStep::Broken, WriteStep::WouldBlock] {
+            for sent in [0, 5, head_len, head_len + 10] {
+                let mut script = vec![];
+                if sent > 0 {
+                    script.push(WriteStep::Accept(sent));
+                }
+                script.push(failure);
+                let mut conn = HttpConnection::new(MockStream::new(&script));
+                conn.enqueue_response(response_with_body(&body));
+                conn.enqueue_response(response_with_body(b"second"));
+                if sent > 0 {
+                    conn.try_write().unwrap();
+                    assert!(conn.pending_write());
+                }
+                assert_eq!(
+                    conn.try_write().unwrap_err(),
+                    ConnectionError::ConnectionClosed
+                );
+                // Both the response that was being sent and the queued one are dropped.
+                assert!(!conn.pending_write());
+                assert_eq!(conn.try_write().unwrap_err(), ConnectionError::InvalidWrite);
+                assert_eq!(conn.stream.received.len(), sent);
+            }
+        }
+    }
+
+    // Responses are sent whole and in the order in which they were queued: a write
+    // never carries bytes of two responses.
+    #[test]
+    fn test_try_write_queued_responses() {
+        let bodies: [&[u8]; 4] = [b"first", b"", b"the third response", b"4"];
+        let mut expected = vec![];
+        let mut conn = HttpConnection::new(MockStream::new(&[]));
+        for body in bodies {
+            let response = response_with_body(body);
+            expected.push(serialize(&response));
+            conn.enqueue_response(response);
+        }
+
+        // Each call sends one response, in the order in which they were queued.
+        let mut sent = vec![];
+        for response in &expected {
+            assert!(conn.pending_write());
+            conn.try_write().unwrap();
+            sent.extend_from_slice(response);
+            assert_eq!(conn.stream.received, sent);
+        }
+        assert!(!conn.pending_write());
+        assert_eq!(conn.stream.write_calls, bodies.len());
+
+        // Same responses, three bytes per write: no byte of a response is sent before
+        // the previous response is complete, and a write never spans two responses.
+        let script = vec![WriteStep::Accept(3); sent.len()];
+        let mut conn = HttpConnection::new(MockStream::new(&script));
+        for body in bodies {
+            conn.enqueue_response(response_with_body(body));
+        }
+        let calls = write_until_done(&mut conn);
+        assert_eq!(
+            calls,
+            expected.iter().map(|r| r.len().div_ceil(3)).sum::<usize>()
+        );
+        assert_eq!(conn.stream.received, sent);
+
+        // A response that is queued while another one is being sent.
+        let mut conn = HttpConnection::new(MockStream::new(&[WriteStep::Accept(10)]));
+        conn.enqueue_response(response_with_body(bodies[0]));
+        conn.try_write().unwrap();
+        conn.enqueue_response(response_with_body(bodies[1]));
+        write_until_done(&mut conn);
+        assert_eq!(
+            conn.stream.received,
+            [&expected[0][..], &expected[1][..]].concat()
+        );
+    }
+
+    // `clear_write_buffer` also forgets a response that was partly sent, so that the
+    // next response is sent from its first byte.
+    #[test]
+    fn test_clear_write_buffer() {
+        let head_len = head_len(&response_with_body(&[b'a'; 100]));
+        let expected_second = serialize(&response_with_body(b"second"));
+
+        // Discard a response of which a part was sent, once inside the headers and once
+        // inside the body. A response that is queued afterwards is sent from its start.
+        for sent in [head_len - 1, head_len + 50] {
+            let mut conn = HttpConnection::new(MockStream::new(&[WriteStep::Accept(sent)]));
+            conn.enqueue_response(response_with_body(&[b'a'; 100]));
+            conn.enqueue_response(response_with_body(b"discarded"));
+            conn.try_write().unwrap();
+            assert!(conn.pending_write());
+            conn.clear_write_buffer();
+            assert!(!conn.pending_write());
+            assert_eq!(conn.try_write().unwrap_err(), ConnectionError::InvalidWrite);
+
+            conn.enqueue_response(response_with_body(b"second"));
+            assert!(conn.pending_write());
+            conn.try_write().unwrap();
+            assert!(!conn.pending_write());
+            assert_eq!(conn.stream.received[sent..], expected_second);
+        }
     }
 }
