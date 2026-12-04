@@ -11,7 +11,6 @@ pub mod ascii {
     pub const COLON: u8 = b':';
     pub const LF: u8 = b'\n';
     pub const SP: u8 = b' ';
-    pub const CRLF_LEN: usize = 2;
 }
 
 ///Errors associated with a header that is invalid.
