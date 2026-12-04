@@ -37,6 +37,14 @@
   headers.
 - Ignore `Expect: 100-continue` in HTTP/1.0 requests instead of sending
   100 Continue.
+- After a request fails to parse, `HttpConnection` reads no more requests:
+  `try_read` returns `ConnectionClosed` from then on. It also drops the file
+  descriptors that it has received. It used to go on parsing what followed the
+  failed request.
+- After a request that fails to parse, `HttpServer` sends the 400 response with
+  `Connection: close` and then closes the connection. It used to keep the
+  connection open. Responses that are provided afterwards for earlier requests
+  on that connection are dropped.
 
 ## Deprecated
 

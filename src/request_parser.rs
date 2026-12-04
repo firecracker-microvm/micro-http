@@ -220,6 +220,17 @@ impl RequestParser {
         matches!(self.state, ParserState::Idle)
     }
 
+    /// Returns `true` if a request has failed to parse, after which the parser
+    /// parses nothing more.
+    pub(crate) fn has_failed(&self) -> bool {
+        matches!(self.state, ParserState::Failed)
+    }
+
+    /// Makes the parser fail, for an error that its caller found in a request.
+    pub(crate) fn fail(&mut self) {
+        self.state = ParserState::Failed;
+    }
+
     /// Takes the line ending at the first CRLF off the front of `buf` and
     /// returns it without the CRLF. Returns `None`, leaving `buf` unchanged,
     /// if no CRLF has arrived yet.
