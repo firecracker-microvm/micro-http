@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::common::ascii::{CR, CRLF_LEN, LF};
-use crate::common::{Body, HttpHeaderError, RequestError};
+use crate::common::{Body, HttpHeaderError, RequestError, Version};
 use crate::headers::Headers;
 use crate::request::{find, Request, RequestLine};
 
@@ -199,6 +199,27 @@ impl RequestParser {
         }
     }
 
+    /// Returns the version for a 100 Continue response if the headers of a
+    /// request expecting one have ended, none of its body has arrived, and
+    /// its version allows interim responses.
+    pub(crate) fn expect_continue(&self) -> Option<Version> {
+        match &self.state {
+            ParserState::InBody { request, body }
+                if body.is_empty()
+                    && request.headers.expect()
+                    && request.http_version().supports_interim_responses() =>
+            {
+                Some(request.http_version())
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if no request is in progress.
+    pub(crate) fn is_idle(&self) -> bool {
+        matches!(self.state, ParserState::Idle)
+    }
+
     /// Takes the line ending at the first CRLF off the front of `buf` and
     /// returns it without the CRLF. Returns `None`, leaving `buf` unchanged,
     /// if no CRLF has arrived yet.
@@ -237,7 +258,7 @@ mod tests {
     #[test]
     fn test_incremental_requests() {
         let headers =
-            "PUT / HTTP/1.0\r\nX-Part: value\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n";
+            "PUT / HTTP/1.1\r\nX-Part: value\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n";
         let long = "a".repeat(3000);
         let next =
             format!("GET /{long} HTTP/1.1\r\nX-Large: {long}\r\nExpect: 100-continue\r\n\r\n");
@@ -257,17 +278,38 @@ mod tests {
             };
             assert_eq!(consumed, expected, "split {split}");
             assert!(request.is_none());
+            // Only a read that ends with the headers leaves the client waiting.
+            assert_eq!(
+                parser.expect_continue(),
+                (split == headers.len()).then_some(Version::Http11),
+                "split {split}"
+            );
 
             let (rest, request) = parser.parse(&input.as_bytes()[consumed..]).unwrap();
             assert_eq!(consumed + rest, headers.len() + 3);
             let request = request.unwrap();
             assert_eq!(request.headers.custom_entries()["X-Part"], "value");
             assert_eq!(request.body.unwrap().raw(), b"abc");
+            assert_eq!(parser.expect_continue(), None);
 
             // Long lines are the caller's responsibility, not the parser's.
             let (consumed, request) = parser.parse(next.as_bytes()).unwrap();
             assert_eq!(consumed, next.len());
             assert!(request.unwrap().body.is_none());
+            assert_eq!(parser.expect_continue(), None);
+        }
+    }
+
+    #[test]
+    fn test_no_continue_for_http10() {
+        // RFC 9110 section 10.1.1: ignore 100-continue in HTTP/1.0 requests.
+        for (version, expected) in [("1.0", None), ("1.1", Some(Version::Http11))] {
+            let input = format!(
+                "PUT / HTTP/{version}\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"
+            );
+            let mut parser = RequestParser::new();
+            parser.parse(input.as_bytes()).unwrap();
+            assert_eq!(parser.expect_continue(), expected, "HTTP/{version}");
         }
     }
 

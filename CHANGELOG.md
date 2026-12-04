@@ -33,6 +33,15 @@
   override `Write::write_vectored` and so relies on its default, the body is
   now accepted no sooner than on the call after the one that completes the
   status line and the headers.
+- Do not send 100 Continue once request body bytes have arrived with the
+  headers.
+- Ignore `Expect: 100-continue` in HTTP/1.0 requests instead of sending
+  100 Continue.
+
+## Deprecated
+
+- Deprecated `RequestError::HeadersWithoutPendingRequest` and
+  `RequestError::BodyWithoutPendingRequest`. `RequestParser` never returns them.
 
 # v0.1.0
 
