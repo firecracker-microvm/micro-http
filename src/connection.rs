@@ -131,9 +131,28 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
     ///
     /// # Errors
     /// `StreamError` is returned when an IO operation fails.
-    /// `ConnectionClosed` is returned when a client prematurely closes the connection.
-    /// `ParseError` is returned when a parsing operation fails.
+    /// `ConnectionClosed` is returned when a client prematurely closes the connection,
+    /// and on every call after a `ParseError`.
+    /// `ParseError` is returned when a parsing operation fails. The connection then
+    /// drops the file descriptors that it has received and reads no more requests:
+    /// the parser cannot tell where the failed request ends.
     pub fn try_read(&mut self) -> Result<(), ConnectionError> {
+        if self.parser.has_failed() {
+            return Err(ConnectionError::ConnectionClosed);
+        }
+        let result = self.read_requests();
+        if let Err(ConnectionError::ParseError(_)) = result {
+            // The parser has failed if the error is its own. The connection finds
+            // other errors itself, such as a line that is too long, and makes the
+            // parser fail for those.
+            self.parser.fail();
+            self.files.clear();
+        }
+        result
+    }
+
+    /// Reads bytes from the stream and parses the requests that they complete.
+    fn read_requests(&mut self) -> Result<(), ConnectionError> {
         // Read some bytes from the stream, which will be appended to what is already
         // present in the buffer from a previous call of `try_read`. There are already
         // `read_cursor` bytes present in the buffer.
@@ -346,6 +365,17 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
     /// Returns `true` if there are bytes waiting to be written into the stream.
     pub fn pending_write(&self) -> bool {
         self.outgoing_response.is_some() || !self.response_queue.is_empty()
+    }
+
+    /// Returns the stream that the connection reads from and writes to.
+    pub(crate) fn stream(&self) -> &T {
+        &self.stream
+    }
+
+    /// Returns `true` if a request has failed to parse, after which the
+    /// connection reads nothing more.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.parser.has_failed()
     }
 }
 
@@ -581,6 +611,11 @@ mod tests {
             ConnectionError::ParseError(RequestError::HeaderError(
                 HttpHeaderError::SizeLimitExceeded(expected_msg.to_string())
             ))
+        );
+        // The connection's own line limit stops it from reading as well.
+        assert_eq!(
+            conn.try_read().unwrap_err(),
+            ConnectionError::ConnectionClosed
         );
     }
 
@@ -951,6 +986,39 @@ mod tests {
             conn.read_bytes().unwrap_err(),
             ConnectionError::ConnectionClosed
         );
+    }
+
+    #[test]
+    fn test_try_read_after_parse_error() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        receiver.set_nonblocking(true).expect("Can't modify socket");
+        let mut conn = HttpConnection::new(receiver);
+
+        // A descriptor arrives with a request that fails to parse.
+        let file = TempFile::new().unwrap().into_file();
+        assert_eq!(
+            sender.send_with_fds(
+                &[b"PUT / HTTP/1.1\r\nContent-Length: x\r\n".as_ref()],
+                &[file.into_raw_fd()]
+            ),
+            Ok(35)
+        );
+        assert_eq!(
+            conn.try_read().unwrap_err(),
+            ConnectionError::ParseError(RequestError::HeaderError(HttpHeaderError::InvalidValue(
+                "Content-Length".to_string(),
+                " x".to_string()
+            )))
+        );
+        // The connection drops the descriptor and reads nothing more, because
+        // it cannot tell where the next request starts.
+        assert!(conn.files.is_empty());
+        sender.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(
+            conn.try_read().unwrap_err(),
+            ConnectionError::ConnectionClosed
+        );
+        assert!(conn.pop_parsed_request().is_none());
     }
 
     #[test]

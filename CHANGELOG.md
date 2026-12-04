@@ -33,6 +33,17 @@
   override `Write::write_vectored` and so relies on its default, the body is
   now accepted no sooner than on the call after the one that completes the
   status line and the headers.
+- After a request fails to parse, `HttpConnection` reads no more requests:
+  `try_read` returns `ConnectionClosed` from then on. It also drops the file
+  descriptors that it has received. It used to go on parsing what followed the
+  failed request.
+- After a request that fails to parse, `HttpServer` sends the 400 response with
+  `Connection: close` and then closes the connection. It used to keep the
+  connection open. Responses that are provided afterwards for earlier requests
+  on that connection are dropped.
+- `HttpServer` now calls `shutdown(2)` on a connection that it closes after a
+  parse error. Users that restrict system calls, for example with seccomp, must
+  allow it.
 
 ## Deprecated
 

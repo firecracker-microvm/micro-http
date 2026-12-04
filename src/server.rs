@@ -128,12 +128,14 @@ impl<T: Read + Write + ScmSocket> ClientConnection<T> {
                 // Check if there are any valid parsed requests in the queue.
                 while let Some(_discarded_request) = self.connection.pop_parsed_request() {}
 
-                // Send an error response for the request that gave us the error.
+                // Send an error response for the request that gave us the error. It is
+                // the last response on this connection, which is closed once it is sent.
                 let mut error_response = Response::new(Version::Http11, StatusCode::BadRequest);
                 error_response.set_body(Body::new(format!(
                     "{{ \"error\": \"{}\nAll previous unanswered requests will be dropped.\" }}",
                     inner
                 )));
+                error_response.set_connection_close();
                 self.connection.enqueue_response(error_response);
             }
             Err(ConnectionError::InvalidWrite) | Err(ConnectionError::StreamWriteError(_)) => {
@@ -161,6 +163,12 @@ impl<T: Read + Write + ScmSocket> ClientConnection<T> {
     }
 
     fn write(&mut self) -> Result<()> {
+        // After a request failed to parse, `flush_outgoing_writes` may have sent the
+        // last response of the connection and closed it, while `epoll` still reports
+        // it as writable. Nothing is left to write.
+        if self.closed_after_parse_error() {
+            return Ok(());
+        }
         // The stream is available for writing.
         match self.connection.try_write() {
             Err(ConnectionError::ConnectionClosed) | Err(ConnectionError::StreamWriteError(_)) => {
@@ -175,7 +183,13 @@ impl<T: Read + Write + ScmSocket> ClientConnection<T> {
             _ => {
                 // Check if we still have bytes to write for this connection.
                 if !self.connection.pending_write() {
-                    self.state = ClientConnectionState::AwaitingIncoming;
+                    // After a request that failed to parse, the connection has sent its
+                    // last response: it is closed instead of being read again.
+                    self.state = if self.connection.has_failed() {
+                        ClientConnectionState::Closed
+                    } else {
+                        ClientConnectionState::AwaitingIncoming
+                    };
                 }
             }
         }
@@ -183,7 +197,7 @@ impl<T: Read + Write + ScmSocket> ClientConnection<T> {
     }
 
     fn enqueue_response(&mut self, response: Response) -> Result<()> {
-        if self.state != ClientConnectionState::Closed {
+        if self.state != ClientConnectionState::Closed && !self.connection.has_failed() {
             self.connection.enqueue_response(response);
         }
         self.in_flight_response_count = self
@@ -198,11 +212,26 @@ impl<T: Read + Write + ScmSocket> ClientConnection<T> {
         self.connection.clear_write_buffer();
     }
 
+    // Returns `true` if the connection is closed because a request failed to parse.
+    fn closed_after_parse_error(&self) -> bool {
+        self.connection.has_failed() && self.state == ClientConnectionState::Closed
+    }
+
     // Returns `true` if the connection is closed and safe to drop.
     fn is_done(&self) -> bool {
         self.state == ClientConnectionState::Closed
             && !self.connection.pending_write()
             && self.in_flight_response_count == 0
+    }
+}
+
+impl ClientConnection<UnixStream> {
+    /// Shuts down the sending side of the stream, so that the client sees its
+    /// end without waiting for the connection to be dropped.
+    fn shutdown_write(&self) {
+        // An error means that the client is already gone, which is the outcome
+        // that we are after.
+        let _ = self.connection.stream().shutdown(std::net::Shutdown::Write);
     }
 }
 
@@ -451,6 +480,15 @@ impl HttpServer {
                             epoll::EventSet::IN | epoll::EventSet::READ_HANG_UP,
                         )?;
                     }
+                    // If the connection is closed instead, after a request that failed to
+                    // parse, we tell the client now, by shutting down our side of the
+                    // stream: the connection itself may have to stay until its in-flight
+                    // responses are absorbed. Nothing is left to exchange, so we only ask
+                    // to be notified when the client hangs up.
+                    if client_connection.closed_after_parse_error() {
+                        client_connection.shutdown_write();
+                        Self::epoll_mod(&self.epoll, fd, epoll::EventSet::READ_HANG_UP)?;
+                    }
                 }
             }
         }
@@ -471,7 +509,9 @@ impl HttpServer {
     }
 
     /// Writes the responses that are left to send, as far as the clients' sockets
-    /// accept them without waiting.
+    /// accept them without waiting. A connection that is closed after a request
+    /// that failed to parse is then shut down, even if its error response could
+    /// not be sent in full.
     ///
     /// # Known issue
     /// A connection whose socket does not accept its whole response without
@@ -488,6 +528,11 @@ impl HttpServer {
                     }
                     break;
                 }
+            }
+            // A connection that is closed after a request that failed to parse has
+            // nothing more to send. We tell the client, as `requests` does.
+            if connection.closed_after_parse_error() {
+                connection.shutdown_write();
             }
         }
     }
@@ -737,11 +782,11 @@ mod tests {
             .unwrap();
         assert!(server.requests().unwrap().is_empty());
         assert!(server.requests().unwrap().is_empty());
-        let mut buf: [u8; 265] = [0; 265];
+        let mut buf: [u8; 260] = [0; 260];
         assert!(socket.read(&mut buf[..]).unwrap() > 0);
         let error_message = b"HTTP/1.1 400 \r\n\
                               Server: Firecracker API\r\n\
-                              Connection: keep-alive\r\n\
+                              Connection: close\r\n\
                               Content-Type: application/json\r\n\
                               Content-Length: 149\r\n\r\n{ \"error\": \"\
                               Request payload with size 51201 is larger than \
@@ -771,11 +816,11 @@ mod tests {
             .unwrap();
         assert!(server.requests().unwrap().is_empty());
         assert!(server.requests().unwrap().is_empty());
-        let mut buf: [u8; 260] = [0; 260];
+        let mut buf: [u8; 255] = [0; 255];
         assert!(socket.read(&mut buf[..]).unwrap() > 0);
         let error_message = b"HTTP/1.1 400 \r\n\
                               Server: Firecracker API\r\n\
-                              Connection: keep-alive\r\n\
+                              Connection: close\r\n\
                               Content-Type: application/json\r\n\
                               Content-Length: 141\r\n\r\n{ \"error\": \"\
                               Request payload with size 5 is larger than the \
@@ -1022,24 +1067,98 @@ mod tests {
             .unwrap();
 
         assert!(server.requests().unwrap().is_empty());
+
+        // A request that follows the failed one is never read: the server
+        // sends the error response, then closes the connection.
+        socket
+            .write_all(b"GET /machine-config HTTP/1.1\r\n\r\n")
+            .unwrap();
         assert!(server.requests().unwrap().is_empty());
-        let mut buf: [u8; 255] = [0; 255];
+        assert!(server.connections.is_empty());
+        let mut buf: [u8; 250] = [0; 250];
         assert!(socket.read(&mut buf[..]).unwrap() > 0);
         let error_message = b"HTTP/1.1 400 \r\n\
                               Server: Firecracker API\r\n\
-                              Connection: keep-alive\r\n\
+                              Connection: close\r\n\
                               Content-Type: application/json\r\n\
                               Content-Length: 136\r\n\r\n{ \"error\": \"Invalid header. \
                               Reason: Invalid value. Key:Content-Length; Value: alpha\nAll previous unanswered requests will be dropped.\" }";
         assert_eq!(&buf[..], &error_message[..]);
+    }
 
+    #[test]
+    fn test_parse_error_with_in_flight_response() {
+        let path_to_socket = get_temp_socket_file();
+
+        let mut server = HttpServer::new(path_to_socket.as_path()).unwrap();
+        server.start_server().unwrap();
+
+        let mut socket = UnixStream::connect(path_to_socket.as_path()).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        assert!(server.requests().unwrap().is_empty());
+
+        // The server hands out a valid request, which is not answered yet.
         socket
-            .write_all(
-                b"PATCH /machine-config HTTP/1.1\r\n\
-                         Content-Length: alpha\r\n\
-                         Content-Type: application/json\r\n\r\nwhatever body",
+            .write_all(b"GET /machine-config HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let server_request = server.requests().unwrap().remove(0);
+
+        // The next request fails to parse. The server sends the error response,
+        // but has to keep the connection until the first request is answered.
+        socket
+            .write_all(b"GET /machine-config HTTP/1.1\r\nContent-Length: alpha\r\n\r\n")
+            .unwrap();
+        assert!(server.requests().unwrap().is_empty());
+        assert!(server.requests().unwrap().is_empty());
+        assert_eq!(server.connections.len(), 1);
+        let mut buf: [u8; 1024] = [0; 1024];
+        let len = socket.read(&mut buf[..]).unwrap();
+        assert!(buf[..len].starts_with(b"HTTP/1.1 400 "));
+        // The client sees the end of the stream without waiting for that.
+        assert_eq!(socket.read(&mut buf[..]).unwrap(), 0);
+
+        // The answer to the first request comes too late: it is dropped.
+        server
+            .respond(
+                server_request.process(|_request| Response::new(Version::Http11, StatusCode::OK)),
             )
             .unwrap();
+
+        // While it waits to be dropped, the connection does not disturb the
+        // server. It goes away the next time the server handles events.
+        let _other_socket = UnixStream::connect(path_to_socket.as_path()).unwrap();
+        assert!(server.requests().unwrap().is_empty());
+        assert_eq!(server.connections.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_error_with_flush() {
+        let path_to_socket = get_temp_socket_file();
+
+        let mut server = HttpServer::new(path_to_socket.as_path()).unwrap();
+        server.start_server().unwrap();
+
+        let mut socket = UnixStream::connect(path_to_socket.as_path()).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        assert!(server.requests().unwrap().is_empty());
+
+        socket
+            .write_all(b"GET /machine-config HTTP/1.1\r\nContent-Length: alpha\r\n\r\n")
+            .unwrap();
+        assert!(server.requests().unwrap().is_empty());
+
+        // The error response is flushed instead of sent by `requests`. The
+        // client sees the end of the stream after it all the same.
+        server.flush_outgoing_writes();
+        let mut buf: [u8; 1024] = [0; 1024];
+        let len = socket.read(&mut buf[..]).unwrap();
+        assert!(buf[..len].starts_with(b"HTTP/1.1 400 "));
+        assert_eq!(socket.read(&mut buf[..]).unwrap(), 0);
+
+        // The server then drops the connection without writing to it again.
+        let _other_socket = UnixStream::connect(path_to_socket.as_path()).unwrap();
+        assert!(server.requests().unwrap().is_empty());
+        assert_eq!(server.connections.len(), 1);
     }
 
     #[test]
