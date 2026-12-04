@@ -1,10 +1,10 @@
 // Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::common::ascii::{CR, CRLF_LEN, LF};
+use crate::common::ascii::{CR, LF};
 use crate::common::{Body, HttpHeaderError, RequestError, Version};
 use crate::headers::Headers;
-use crate::request::{find, Request, RequestLine};
+use crate::request::{Request, RequestLine};
 
 /// Describes where the next byte belongs within the current HTTP request.
 #[derive(Debug)]
@@ -103,7 +103,7 @@ impl RequestParser {
             // request leaves the parser idle.
             self.state = match std::mem::replace(&mut self.state, ParserState::Failed) {
                 ParserState::Idle => {
-                    let Some(line) = Self::take_line(&mut rest) else {
+                    let Some(line) = Self::take_line(&mut rest)? else {
                         self.state = ParserState::Idle;
                         break None;
                     };
@@ -115,7 +115,7 @@ impl RequestParser {
                     })
                 }
                 ParserState::InHeaders(mut request) => {
-                    let Some(line) = Self::take_line(&mut rest) else {
+                    let Some(line) = Self::take_line(&mut rest)? else {
                         self.state = ParserState::InHeaders(request);
                         break None;
                     };
@@ -233,12 +233,25 @@ impl RequestParser {
 
     /// Takes the line ending at the first CRLF off the front of `buf` and
     /// returns it without the CRLF. Returns `None`, leaving `buf` unchanged,
-    /// if no CRLF has arrived yet.
-    fn take_line<'a>(buf: &mut &'a [u8]) -> Option<&'a [u8]> {
+    /// if the line is incomplete.
+    fn take_line<'a>(buf: &mut &'a [u8]) -> Result<Option<&'a [u8]>, RequestError> {
         let bytes = *buf;
-        let (line, terminator) = bytes.split_at_checked(find(bytes, &[CR, LF])?)?;
-        *buf = terminator.get(CRLF_LEN..)?;
-        Some(line)
+        let Some(index) = bytes.iter().position(|byte| matches!(*byte, CR | LF)) else {
+            // No CR or LF yet; wait for the rest of the line.
+            return Ok(None);
+        };
+        let (line, terminator) = bytes.split_at(index);
+        match terminator {
+            // CRLF terminates the line; neither byte belongs to its contents.
+            [CR, LF, rest @ ..] => {
+                *buf = rest;
+                Ok(Some(line))
+            }
+            // The buffer ends at CR; wait for its LF.
+            [CR] => Ok(None),
+            // A bare LF, or a CR followed by anything other than LF, is invalid.
+            _ => Err(RequestError::InvalidRequest),
+        }
     }
 }
 
@@ -273,7 +286,7 @@ mod tests {
         let long = "a".repeat(3000);
         let next =
             format!("GET /{long} HTTP/1.1\r\nX-Large: {long}\r\nExpect: 100-continue\r\n\r\n");
-        let input = format!("{headers}abc{next}");
+        let input = format!("{headers}abc{next}\n");
         let mut parser = RequestParser::default();
         parser.set_payload_max_size(3);
 
@@ -285,7 +298,7 @@ mod tests {
             let expected = if in_body {
                 split
             } else {
-                prefix.rfind("\r\n").map_or(0, |i| i + CRLF_LEN)
+                prefix.rfind("\r\n").map_or(0, |i| i + "\r\n".len())
             };
             assert_eq!(consumed, expected, "split {split}");
             assert!(request.is_none());
@@ -304,7 +317,7 @@ mod tests {
             assert_eq!(parser.expect_continue(), None);
 
             // Long lines are the caller's responsibility, not the parser's.
-            let (consumed, request) = parser.parse(next.as_bytes()).unwrap();
+            let (consumed, request) = parser.parse(&input.as_bytes()[consumed + rest..]).unwrap();
             assert_eq!(consumed, next.len());
             assert!(request.unwrap().body.is_none());
             assert_eq!(parser.expect_continue(), None);
@@ -365,5 +378,45 @@ mod tests {
             RequestParser::parse_complete(b"PUT / HTTP/1.1\r\nbad\r\n\r\n").unwrap_err(),
             RequestError::HeaderError(HttpHeaderError::InvalidFormat("bad".into()))
         );
+    }
+
+    #[test]
+    fn test_request_framing() {
+        use RequestError::InvalidRequest;
+
+        let request_line = "PUT / HTTP/1.1\r\n";
+        for (prefix, line, expected) in [
+            ("", "PUT /\n HTTP/1.1", InvalidRequest),
+            ("", "PUT /\r HTTP/1.1", InvalidRequest),
+            (request_line, "X: a\nb", InvalidRequest),
+            (request_line, "X: a\rb", InvalidRequest),
+        ] {
+            let input = format!("{line}\r\n\r\n");
+            let mut parser = RequestParser::new();
+            parser.parse(prefix.as_bytes()).unwrap();
+            assert_eq!(
+                parser.parse(input.as_bytes()).unwrap_err(),
+                expected,
+                "{line:?}"
+            );
+
+            // Embedded CR or LF must fail even before a complete line arrives.
+            if line.contains(['\r', '\n']) {
+                let partial = format!("{prefix}{line}");
+                assert_eq!(
+                    RequestParser::new().parse(partial.as_bytes()).unwrap_err(),
+                    expected,
+                    "{line:?}"
+                );
+            }
+        }
+
+        let input =
+            b"PUT / HTTP/1.1\r\ncontent-length:  0 \r\nX-Ttl: 60\r\nAccept: text/plain\r\n\r\n";
+        let mut parser = RequestParser::new();
+        parser.set_payload_max_size(0);
+        let (consumed, request) = parser.parse(input).unwrap();
+        assert_eq!(consumed, input.len());
+        assert!(request.unwrap().body.is_none());
     }
 }
