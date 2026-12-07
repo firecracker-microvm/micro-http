@@ -82,7 +82,7 @@ impl Header {
 pub struct Headers {
     /// The `Content-Length` header field tells us how many bytes we need to receive
     /// from the source after the headers.
-    content_length: u32,
+    content_length: usize,
     /// The `Expect` header field is set when the headers contain the entry "Expect: 100-continue".
     /// This means that, per HTTP/1.1 specifications, we must send a response with the status code
     /// 100 after we have received the headers in order to receive the body of the request. This
@@ -150,7 +150,7 @@ impl Headers {
                 }
                 if let Ok(head) = Header::try_from(entry[0].as_bytes()) {
                     match head {
-                        Header::ContentLength => match entry[1].trim().parse::<u32>() {
+                        Header::ContentLength => match entry[1].trim().parse::<usize>() {
                             Ok(content_length) => {
                                 self.content_length = content_length;
                                 Ok(())
@@ -228,7 +228,7 @@ impl Headers {
     }
 
     /// Returns the content length of the body.
-    pub fn content_length(&self) -> u32 {
+    pub fn content_length(&self) -> usize {
         self.content_length
     }
 
@@ -436,7 +436,7 @@ mod tests {
     use std::collections::HashMap;
 
     impl Headers {
-        pub fn new(content_length: u32, expect: bool, chunked: bool) -> Self {
+        pub fn new(content_length: usize, expect: bool, chunked: bool) -> Self {
             Self {
                 content_length,
                 expect,
@@ -575,6 +575,25 @@ mod tests {
             RequestError::HeaderError(HttpHeaderError::InvalidValue(
                 "Content-Length".to_string(),
                 " -55".to_string()
+            ))
+        );
+
+        // A length that does not fit in 32 bits is valid.
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            Headers::try_from(b"Content-Length: 4294967296\r\n\r\n")
+                .unwrap()
+                .content_length(),
+            1 << 32
+        );
+
+        // A length that does not fit in a `usize` is not.
+        assert_eq!(
+            Headers::try_from(b"Content-Length: 340282366920938463463374607431768211456\r\n\r\n")
+                .unwrap_err(),
+            RequestError::HeaderError(HttpHeaderError::InvalidValue(
+                "Content-Length".to_string(),
+                " 340282366920938463463374607431768211456".to_string()
             ))
         );
 
