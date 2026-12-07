@@ -46,7 +46,7 @@ pub struct HttpConnection<T> {
     body_vec: Vec<u8>,
     /// Represents how many bytes from the body of the request are still
     /// to be read.
-    body_bytes_to_be_read: u32,
+    body_bytes_to_be_read: usize,
     /// A queue of all requests that have been fully received and parsed.
     parsed_requests: VecDeque<Request>,
     /// A queue of requests that are waiting to be sent.
@@ -290,11 +290,11 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
                 if request.headers.content_length() == 0 {
                     self.state = ConnectionState::RequestReady;
                 } else {
-                    if request.headers.content_length() as usize > self.payload_max_size {
+                    if request.headers.content_length() > self.payload_max_size {
                         return Err(ConnectionError::ParseError(
                             RequestError::SizeLimitExceeded(
                                 self.payload_max_size,
-                                request.headers.content_length() as usize,
+                                request.headers.content_length(),
                             ),
                         ));
                     }
@@ -387,8 +387,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
         }
         let start_to_end = end_cursor
             .checked_sub(*line_start_index)
-            .ok_or(ConnectionError::ParseError(RequestError::Underflow))?
-            as u32;
+            .ok_or(ConnectionError::ParseError(RequestError::Underflow))?;
         if self.body_bytes_to_be_read > start_to_end {
             // Append everything that we read to our current incomplete body and update
             // `body_bytes_to_be_read`.
@@ -409,7 +408,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
 
         // Append only the remaining necessary bytes to the body of the request.
         let line_end = line_start_index
-            .checked_add(self.body_bytes_to_be_read as usize)
+            .checked_add(self.body_bytes_to_be_read)
             .ok_or(ConnectionError::ParseError(RequestError::Overflow))?;
         // The slice access is safe as `line_end` is a sum of `line_start_index` + something else.
         self.body_vec
@@ -427,7 +426,7 @@ impl<T: Read + Write + ScmSocket> HttpConnection<T> {
         // Assign the body of the request.
         let placeholder: Vec<_> = self
             .body_vec
-            .drain(..request.headers.content_length() as usize)
+            .drain(..request.headers.content_length())
             .collect();
         request.body = Some(Body::new(placeholder));
 
@@ -1006,6 +1005,25 @@ mod tests {
         assert_eq!(
             conn.try_read().unwrap_err(),
             ConnectionError::ParseError(RequestError::SizeLimitExceeded(5, MAX_PAYLOAD_SIZE))
+        );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_payload_size_limit_above_32_bits() {
+        // A length that does not fit in 32 bits is compared with the limit as it is.
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        receiver.set_nonblocking(true).expect("Can't modify socket");
+        let mut conn = HttpConnection::new(receiver);
+        sender
+            .write_all(
+                b"PUT http://localhost/home HTTP/1.1\r\n\
+                                 Content-Length: 4294967296\r\n\r\naaaaaa",
+            )
+            .unwrap();
+        assert_eq!(
+            conn.try_read().unwrap_err(),
+            ConnectionError::ParseError(RequestError::SizeLimitExceeded(MAX_PAYLOAD_SIZE, 1 << 32))
         );
     }
 

@@ -15,6 +15,13 @@
 - Always set 'Content-Length' in non-100/204 responses regardless of whether the
   body is empty. Otherwise, the client waits for the server to close the
   connection or for timeout to occur.
+- `Content-Length` is now a `usize`. It was an `i32` for a response
+  (`Response::set_content_length`, `Response::content_length` and
+  `ResponseHeaders::set_content_length`) and a `u32` for a request
+  (`Headers::content_length`). `Response::set_body` used to set a wrong
+  `Content-Length` for a body of 2 GiB or more. A request that announces 4 GiB
+  or more is no longer refused for an invalid header value: it is compared with
+  the payload size limit like any other.
 
 # v0.1.0
 

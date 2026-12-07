@@ -262,7 +262,7 @@ impl Request {
                         let body_len = headers_and_body.len() - crlf_end;
                         // Headers suggest we have a body, but the buffer is shorter than the specified
                         // content length.
-                        if body_len < content_length as usize {
+                        if body_len < content_length {
                             return Err(RequestError::InvalidRequest);
                         }
                         // Slice access is safe because `crlf_end` is the index after two CRLF
@@ -270,7 +270,7 @@ impl Request {
                         let body_as_bytes = &headers_and_body[crlf_end..];
                         // If the actual length of the body is different than the `Content-Length` value
                         // in the headers, then this request is invalid.
-                        if body_as_bytes.len() == content_length as usize {
+                        if body_as_bytes.len() == content_length {
                             Some(Body::new(body_as_bytes))
                         } else {
                             return Err(RequestError::InvalidRequest);

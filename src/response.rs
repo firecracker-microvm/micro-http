@@ -94,7 +94,7 @@ impl StatusLine {
 /// The content type can be updated with a call to `set_content_type`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResponseHeaders {
-    content_length: Option<i32>,
+    content_length: Option<usize>,
     content_type: MediaType,
     deprecation: bool,
     server: String,
@@ -197,7 +197,7 @@ impl ResponseHeaders {
     }
 
     /// Sets the content length to be written in the HTTP response.
-    pub fn set_content_length(&mut self, content_length: Option<i32>) {
+    pub fn set_content_length(&mut self, content_length: Option<usize>) {
         self.content_length = content_length;
     }
 
@@ -302,7 +302,7 @@ impl Response {
     /// This function has side effects because it also updates the headers:
     /// - `ContentLength`: this is set to the length of the specified body.
     pub fn set_body(&mut self, body: Body) {
-        self.headers.set_content_length(Some(body.len() as i32));
+        self.headers.set_content_length(Some(body.len()));
         self.body = Some(body);
     }
 
@@ -310,7 +310,7 @@ impl Response {
     ///
     /// It is recommended to use this method only when removing Content-Length
     /// field if the response status is not 1XX or 204.
-    pub fn set_content_length(&mut self, content_length: Option<i32>) {
+    pub fn set_content_length(&mut self, content_length: Option<usize>) {
         self.headers.set_content_length(content_length);
     }
 
@@ -388,7 +388,7 @@ impl Response {
     }
 
     /// Returns the Content Length of the response.
-    pub fn content_length(&self) -> i32 {
+    pub fn content_length(&self) -> usize {
         self.headers.content_length.unwrap_or(0)
     }
 
@@ -580,6 +580,14 @@ mod tests {
 
     #[test]
     fn test_content_length() {
+        // A length that does not fit in 31 bits is sent as it is.
+        let mut response = Response::new(Version::Http10, StatusCode::OK);
+        response.set_content_length(Some(1 << 31));
+        assert_eq!(response.content_length(), 1 << 31);
+        let mut response_buf = Vec::new();
+        response.write_all(&mut response_buf).unwrap();
+        assert!(response_buf.ends_with(b"Content-Length: 2147483648\r\n\r\n"));
+
         // If the status code is 1XX or 204, Content-Length field must not exist.
         let response = Response::new(Version::Http10, StatusCode::Continue);
         let expected_response: &'static [u8] = b"HTTP/1.0 100 \r\n\
