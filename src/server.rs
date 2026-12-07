@@ -1134,6 +1134,9 @@ mod tests {
         // Start a thread running the server, expect it to report shutdown event.
         let handler = std::thread::spawn(move || {
             *res_clone.lock().unwrap() = server.requests();
+            // Hand the server back instead of dropping it here, which would close its
+            // socket: the main thread may not have connected to it yet.
+            server
         });
 
         // Trigger kill switch.
@@ -1147,8 +1150,9 @@ mod tests {
                          Content-Type: application/json\r\n\r\nwhatever body",
             )
             .unwrap();
-        // Wait for server thread to handle events.
-        handler.join().unwrap();
+        // Wait for server thread to handle events. The server lives until the end of
+        // the test.
+        let _server = handler.join().unwrap();
 
         // Expect shutdown event instead of http request event.
         let res = request_result.lock().unwrap();
