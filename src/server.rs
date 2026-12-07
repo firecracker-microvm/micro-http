@@ -470,11 +470,14 @@ impl HttpServer {
         Ok(parsed_requests)
     }
 
-    /// This function is responsible with flushing any remaining outgoing
-    /// requests on the server.
+    /// Writes the responses that are left to send, as far as the clients' sockets
+    /// accept them without waiting.
     ///
-    /// Note that this function can block the thread on write, since the
-    /// operation is blocking.
+    /// # Known issue
+    /// A connection whose socket does not accept its whole response without
+    /// waiting is given up on: the rest of the response is never sent, and the
+    /// socket is not closed, so the client hangs on a partial response until
+    /// it times out on its own.
     pub fn flush_outgoing_writes(&mut self) {
         for (_, connection) in self.connections.iter_mut() {
             while connection.state == ClientConnectionState::AwaitingOutgoing {
