@@ -22,6 +22,14 @@
   `Content-Length` for a body of 2 GiB or more. A request that announces 4 GiB
   or more is no longer refused for an invalid header value: it is compared with
   the payload size limit like any other.
+- `HttpConnection::try_write` no longer copies the body of a response, and no
+  longer moves the bytes that are left to send after a partial write, which
+  made the cost of sending a response grow with the square of its size. Each
+  call sends what is left of the response with a single vectored write, the
+  body straight from the `Response` that holds it. On a stream that does not
+  override `Write::write_vectored` and so relies on its default, the body is
+  now accepted no sooner than on the call after the one that completes the
+  status line and the headers.
 
 # v0.1.0
 
