@@ -101,6 +101,7 @@ pub struct ResponseHeaders {
     allow: Vec<Method>,
     accept_encoding: bool,
     custom_headers: HashMap<String, String>,
+    connection_close: bool,
 }
 
 impl Default for ResponseHeaders {
@@ -113,6 +114,7 @@ impl Default for ResponseHeaders {
             allow: Vec::new(),
             accept_encoding: false,
             custom_headers: HashMap::default(),
+            connection_close: false,
         }
     }
 }
@@ -167,7 +169,12 @@ impl ResponseHeaders {
         buf.write_all(self.server.as_bytes())?;
         buf.write_all(&[CR, LF])?;
 
-        buf.write_all(b"Connection: keep-alive")?;
+        let connection: &[u8] = if self.connection_close {
+            b"Connection: close"
+        } else {
+            b"Connection: keep-alive"
+        };
+        buf.write_all(connection)?;
         buf.write_all(&[CR, LF])?;
 
         self.write_allow_header(buf)?;
@@ -222,6 +229,12 @@ impl ResponseHeaders {
     #[allow(unused)]
     pub fn set_encoding(&mut self) {
         self.accept_encoding = true;
+    }
+
+    /// Announces with `Connection: close` that the connection is closed once the
+    /// response is sent. Closing it is up to whoever sends the response.
+    pub(crate) fn set_connection_close(&mut self) {
+        self.connection_close = true;
     }
 
     /// Sets custom headers to be written in the HTTP response.
@@ -327,6 +340,11 @@ impl Response {
     /// Updates the encoding type of `Response`.
     pub fn set_encoding(&mut self) {
         self.headers.set_encoding();
+    }
+
+    /// Announces that the connection is closed once this `Response` is sent.
+    pub(crate) fn set_connection_close(&mut self) {
+        self.headers.set_connection_close();
     }
 
     /// Sets the HTTP response server.

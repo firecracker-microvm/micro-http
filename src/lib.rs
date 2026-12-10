@@ -15,7 +15,9 @@
 //! headers:
 //! - Content-Length
 //! - Expect
-//! - Transfer-Encoding
+//!
+//! Any Transfer-Encoding request header is rejected because this implementation
+//! does not decode transfer codings.
 //!
 //! The **Response** does not have a public interface for adding headers, but whenever
 //! a write to the **Body** is made, the headers **ContentLength** and **MediaType**
@@ -110,6 +112,7 @@
 mod common;
 mod connection;
 mod request;
+mod request_parser;
 mod response;
 mod router;
 mod server;
@@ -121,5 +124,6 @@ pub use crate::common::headers::{Encoding, Headers, MediaType};
 pub use crate::common::{Body, HttpHeaderError, Method, Version};
 pub use crate::connection::{ConnectionError, HttpConnection};
 pub use crate::request::{Request, RequestError};
+pub use crate::request_parser::RequestParser;
 pub use crate::response::{Response, ResponseHeaders, StatusCode};
 pub use crate::server::{HttpServer, ServerError, ServerRequest, ServerResponse};

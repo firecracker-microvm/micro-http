@@ -11,7 +11,6 @@ pub mod ascii {
     pub const COLON: u8 = b':';
     pub const LF: u8 = b'\n';
     pub const SP: u8 = b' ';
-    pub const CRLF_LEN: usize = 2;
 }
 
 ///Errors associated with a header that is invalid.
@@ -76,10 +75,12 @@ impl Display for HttpHeaderError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RequestError {
     /// No request was pending while the request body was being parsed.
+    #[deprecated(note = "never returned by `RequestParser`")]
     BodyWithoutPendingRequest,
     /// Header specified is either invalid or not supported by this HTTP implementation.
     HeaderError(HttpHeaderError),
     /// No request was pending while the request headers were being parsed.
+    #[deprecated(note = "never returned by `RequestParser`")]
     HeadersWithoutPendingRequest,
     /// The HTTP Method is not supported or it is invalid.
     InvalidHttpMethod(&'static str),
@@ -97,6 +98,7 @@ pub enum RequestError {
     SizeLimitExceeded(usize, usize),
 }
 
+#[allow(deprecated)]
 impl Display for RequestError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), Error> {
         match self {
@@ -322,6 +324,16 @@ impl Version {
         }
     }
 
+    /// Returns `true` if clients using this version accept 1xx (interim)
+    /// responses such as 100 Continue. HTTP/1.0 defined none, so RFC 9110
+    /// section 15.2 forbids sending one to an HTTP/1.0 client.
+    pub(crate) fn supports_interim_responses(self) -> bool {
+        match self {
+            Self::Http10 => false,
+            Self::Http11 => true,
+        }
+    }
+
     /// Creates a new HTTP Version from an `u8 slice`.
     ///
     /// The supported versions are HTTP/1.0 and HTTP/1.1.
@@ -429,6 +441,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_display_request_error() {
         assert_eq!(
             format!("{}", RequestError::BodyWithoutPendingRequest),

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::result::Result;
 
+use crate::common::ascii::{CR, LF};
 use crate::HttpHeaderError;
 use crate::RequestError;
 
@@ -76,22 +77,20 @@ impl Header {
 /// All the other possible header fields are not necessary in order to serve this connection
 /// and, thus, are not of interest to us. However, we still look for header fields that might
 /// invalidate our request as we don't support the full set of HTTP/1.1 specification.
-/// Such header entries are "Transfer-Encoding: identity; q=0", which means a compression
-/// algorithm is applied to the body of the request, or "Expect: 103-checkpoint".
+/// Any Transfer-Encoding header invalidates the request because transfer codings
+/// are not decoded by this implementation.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Headers {
     /// The `Content-Length` header field tells us how many bytes we need to receive
     /// from the source after the headers.
     content_length: usize,
+    /// Distinguishes an absent Content-Length from a declared zero length.
+    content_length_seen: bool,
     /// The `Expect` header field is set when the headers contain the entry "Expect: 100-continue".
     /// This means that, per HTTP/1.1 specifications, we must send a response with the status code
     /// 100 after we have received the headers in order to receive the body of the request. This
     /// field should be known immediately after parsing the headers.
     expect: bool,
-    /// `Chunked` is a possible value of the `Transfer-Encoding` header field and every HTTP/1.1
-    /// server must support it. It is useful only when receiving the body of the request and should
-    /// be known immediately after parsing the headers.
-    chunked: bool,
     /// `Accept` header might be used by HTTP clients to enforce server responses with content
     /// formatted in a specific way.
     accept: MediaType,
@@ -104,8 +103,8 @@ impl Default for Headers {
     fn default() -> Self {
         Self {
             content_length: Default::default(),
+            content_length_seen: false,
             expect: Default::default(),
-            chunked: Default::default(),
             // The default `Accept` media type is plain text. This is inclusive enough
             // for structured and unstructured text.
             accept: MediaType::PlainText,
@@ -139,41 +138,68 @@ impl Headers {
     ///     .is_err());
     /// ```
     pub fn parse_header_line(&mut self, header_line: &[u8]) -> Result<(), RequestError> {
-        // Headers must be ASCII, so also UTF-8 valid.
+        if header_line.iter().any(|byte| matches!(*byte, CR | LF)) {
+            return Err(RequestError::InvalidRequest);
+        }
+        // Field values may contain obs-text, but headers must still be UTF-8 valid.
         match std::str::from_utf8(header_line) {
             Ok(headers_str) => {
-                let entry = headers_str.splitn(2, ':').collect::<Vec<&str>>();
-                if entry.len() != 2 {
+                let Some((name, value)) = headers_str.split_once(':') else {
                     return Err(RequestError::HeaderError(HttpHeaderError::InvalidFormat(
-                        entry[0].to_string(),
+                        headers_str.to_string(),
+                    )));
+                };
+                if !is_token(name) {
+                    return Err(RequestError::HeaderError(HttpHeaderError::InvalidFormat(
+                        name.to_string(),
                     )));
                 }
+                if !is_field_value(value) {
+                    return Err(RequestError::HeaderError(HttpHeaderError::InvalidValue(
+                        name.to_string(),
+                        value.to_string(),
+                    )));
+                }
+                let entry = [name, value];
+                let value = trim_ows(value);
                 if let Ok(head) = Header::try_from(entry[0].as_bytes()) {
                     match head {
-                        Header::ContentLength => match entry[1].trim().parse::<usize>() {
-                            Ok(content_length) => {
-                                self.content_length = content_length;
-                                Ok(())
-                            }
-                            Err(_) => {
-                                Err(RequestError::HeaderError(HttpHeaderError::InvalidValue(
-                                    entry[0].to_string(),
-                                    entry[1].to_string(),
-                                )))
-                            }
-                        },
-                        Header::ContentType => {
-                            match MediaType::try_from(entry[1].trim().as_bytes()) {
-                                Ok(_) => Ok(()),
-                                Err(_) => Err(RequestError::HeaderError(
-                                    HttpHeaderError::UnsupportedValue(
+                        Header::ContentLength => {
+                            if self.content_length_seen
+                                || value.is_empty()
+                                || !value.bytes().all(|byte| byte.is_ascii_digit())
+                            {
+                                return Err(RequestError::HeaderError(
+                                    HttpHeaderError::InvalidValue(
                                         entry[0].to_string(),
                                         entry[1].to_string(),
                                     ),
-                                )),
+                                ));
+                            }
+                            match value.parse::<usize>() {
+                                Ok(content_length) => {
+                                    self.content_length = content_length;
+                                    self.content_length_seen = true;
+                                    Ok(())
+                                }
+                                Err(_) => {
+                                    Err(RequestError::HeaderError(HttpHeaderError::InvalidValue(
+                                        entry[0].to_string(),
+                                        entry[1].to_string(),
+                                    )))
+                                }
                             }
                         }
-                        Header::Accept => match MediaType::try_from(entry[1].trim().as_bytes()) {
+                        Header::ContentType => match MediaType::from_field_value(value) {
+                            Ok(_) => Ok(()),
+                            Err(_) => Err(RequestError::HeaderError(
+                                HttpHeaderError::UnsupportedValue(
+                                    entry[0].to_string(),
+                                    entry[1].to_string(),
+                                ),
+                            )),
+                        },
+                        Header::Accept => match MediaType::from_field_value(value) {
                             Ok(accept_type) => {
                                 self.accept = accept_type;
                                 Ok(())
@@ -185,20 +211,13 @@ impl Headers {
                                 ),
                             )),
                         },
-                        Header::TransferEncoding => match entry[1].trim() {
-                            "chunked" => {
-                                self.chunked = true;
-                                Ok(())
-                            }
-                            "identity" => Ok(()),
-                            _ => Err(RequestError::HeaderError(
-                                HttpHeaderError::UnsupportedValue(
-                                    entry[0].to_string(),
-                                    entry[1].to_string(),
-                                ),
-                            )),
-                        },
-                        Header::Expect => match entry[1].trim() {
+                        Header::TransferEncoding => Err(RequestError::HeaderError(
+                            HttpHeaderError::UnsupportedFeature(
+                                entry[0].to_string(),
+                                entry[1].to_string(),
+                            ),
+                        )),
+                        Header::Expect => match value {
                             "100-continue" => {
                                 self.expect = true;
                                 Ok(())
@@ -211,13 +230,10 @@ impl Headers {
                             )),
                         },
                         Header::Server => Ok(()),
-                        Header::AcceptEncoding => Encoding::try_from(entry[1].trim().as_bytes()),
+                        Header::AcceptEncoding => Encoding::check_field_value(value),
                     }
                 } else {
-                    self.insert_custom_header(
-                        entry[0].trim().to_string(),
-                        entry[1].trim().to_string(),
-                    )?;
+                    self.insert_custom_header(entry[0].to_string(), value.to_string())?;
                     Ok(())
                 }
             }
@@ -232,16 +248,17 @@ impl Headers {
         self.content_length
     }
 
-    /// Returns `true` if the transfer encoding is chunked.
-    #[allow(unused)]
-    pub fn chunked(&self) -> bool {
-        self.chunked
-    }
-
     /// Returns `true` if the client is expecting the code 100.
     #[allow(unused)]
     pub fn expect(&self) -> bool {
         self.expect
+    }
+
+    /// Returns `false`: every request with a `Transfer-Encoding` header is
+    /// rejected, so no parsed request is chunked.
+    #[deprecated(note = "always `false`: requests with Transfer-Encoding are rejected")]
+    pub fn chunked(&self) -> bool {
+        false
     }
 
     /// Returns the `Accept` header `MediaType`.
@@ -309,6 +326,30 @@ impl Headers {
     }
 }
 
+/// Returns `true` if `name` is a token, the form RFC 9110 section 5.6.2
+/// requires of a field name.
+fn is_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// Returns `true` if `value` holds only the bytes RFC 9110 section 5.5 allows
+/// in a field value: visible ASCII, SP, HTAB and obs-text (0x80 to 0xff).
+fn is_field_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| matches!(byte, b'\t' | b' '..=b'~' | 0x80..=0xff))
+}
+
+/// Strips optional whitespace from both ends of `value`. RFC 9110 sections 5.5,
+/// 5.6.1 and 5.6.3 limit it to SP and HTAB around field values and list members;
+/// any other space belongs to the value.
+fn trim_ows(value: &str) -> &str {
+    value.trim_matches([' ', '\t'])
+}
+
 /// Wrapper over supported AcceptEncoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Encoding {}
@@ -337,32 +378,39 @@ impl Encoding {
             return Err(RequestError::InvalidRequest);
         }
         match std::str::from_utf8(bytes) {
-            Ok(headers_str) => {
-                let entry = headers_str.split(',').collect::<Vec<&str>>();
-
-                for encoding in entry {
-                    match encoding.trim() {
-                        "identity;q=0" => {
-                            Err(RequestError::HeaderError(HttpHeaderError::InvalidValue(
-                                "Accept-Encoding".to_string(),
-                                encoding.to_string(),
-                            )))
-                        }
-                        "*;q=0" if !headers_str.contains("identity") => {
-                            Err(RequestError::HeaderError(HttpHeaderError::InvalidValue(
-                                "Accept-Encoding".to_string(),
-                                encoding.to_string(),
-                            )))
-                        }
-                        _ => Ok(()),
-                    }?;
-                }
-                Ok(())
-            }
+            Ok(headers_str) => Self::check_members(headers_str, str::trim),
             Err(utf8_err) => Err(RequestError::HeaderError(
                 HttpHeaderError::InvalidUtf8String(utf8_err),
             )),
         }
+    }
+
+    // Checks an `Accept-Encoding` value from a header line, whose surrounding
+    // optional whitespace has already been trimmed.
+    fn check_field_value(value: &str) -> Result<(), RequestError> {
+        if value.is_empty() {
+            return Err(RequestError::InvalidRequest);
+        }
+        Self::check_members(value, trim_ows)
+    }
+
+    fn check_members(value: &str, trim: fn(&str) -> &str) -> Result<(), RequestError> {
+        for encoding in value.split(',') {
+            match trim(encoding) {
+                "identity;q=0" => Err(RequestError::HeaderError(HttpHeaderError::InvalidValue(
+                    "Accept-Encoding".to_string(),
+                    encoding.to_string(),
+                ))),
+                "*;q=0" if !value.contains("identity") => {
+                    Err(RequestError::HeaderError(HttpHeaderError::InvalidValue(
+                        "Accept-Encoding".to_string(),
+                        encoding.to_string(),
+                    )))
+                }
+                _ => Ok(()),
+            }?;
+        }
+        Ok(())
     }
 }
 
@@ -404,7 +452,12 @@ impl MediaType {
         }
         let utf8_slice =
             String::from_utf8(bytes.to_vec()).map_err(|_| RequestError::InvalidRequest)?;
-        match utf8_slice.as_str().trim() {
+        Self::from_field_value(utf8_slice.trim())
+    }
+
+    // Matches a media type value with no surrounding whitespace.
+    fn from_field_value(value: &str) -> Result<Self, RequestError> {
+        match value {
             "text/plain" => Ok(Self::PlainText),
             "application/json" => Ok(Self::ApplicationJson),
             _ => Err(RequestError::InvalidRequest),
@@ -436,11 +489,11 @@ mod tests {
     use std::collections::HashMap;
 
     impl Headers {
-        pub fn new(content_length: usize, expect: bool, chunked: bool) -> Self {
+        pub fn new(content_length: usize, expect: bool) -> Self {
             Self {
                 content_length,
+                content_length_seen: content_length != 0,
                 expect,
-                chunked,
                 accept: MediaType::PlainText,
                 custom_entries: HashMap::default(),
             }
@@ -448,11 +501,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_default() {
         let headers = Headers::default();
         assert_eq!(headers.content_length(), 0);
-        assert!(!headers.chunked());
         assert!(!headers.expect());
+        assert!(!headers.chunked());
         assert_eq!(headers.accept(), MediaType::PlainText);
         assert_eq!(headers.custom_entries(), &HashMap::default());
     }
@@ -614,6 +668,13 @@ mod tests {
             )))
         );
 
+        for line in [b"X: a\nb", b"X: a\rb"] {
+            assert_eq!(
+                header.parse_header_line(line),
+                Err(RequestError::InvalidRequest)
+            );
+        }
+
         // Invalid content length.
         assert_eq!(
             header.parse_header_line(b"Content-Length: five"),
@@ -627,7 +688,7 @@ mod tests {
         assert_eq!(
             header.parse_header_line(b"Transfer-Encoding: gzip"),
             Err(RequestError::HeaderError(
-                HttpHeaderError::UnsupportedValue(
+                HttpHeaderError::UnsupportedFeature(
                     "Transfer-Encoding".to_string(),
                     " gzip".to_string()
                 )
@@ -664,12 +725,6 @@ mod tests {
                 String::from_utf8(input.to_vec()).unwrap_err().utf8_error()
             ))
         );
-
-        // Test valid transfer encoding.
-        assert!(header
-            .parse_header_line(b"Transfer-Encoding: chunked")
-            .is_ok());
-        assert!(header.chunked());
 
         // Test valid expect.
         assert!(header.parse_header_line(b"Expect: 100-continue").is_ok());
@@ -729,6 +784,7 @@ mod tests {
         // Test that any number of whitespace characters are accepted before the header value.
         // For Content-Length
         assert!(header.parse_header_line(b"Content-Length:24").is_ok());
+        header = Headers::default();
         assert!(header.parse_header_line(b"Content-Length:   24").is_ok());
 
         // For ContentType
@@ -745,16 +801,6 @@ mod tests {
             .parse_header_line(b"Accept:  application/json")
             .is_ok());
 
-        // For Transfer-Encoding
-        assert!(header
-            .parse_header_line(b"Transfer-Encoding:chunked")
-            .is_ok());
-        assert!(header.chunked());
-        assert!(header
-            .parse_header_line(b"Transfer-Encoding:    chunked")
-            .is_ok());
-        assert!(header.chunked());
-
         // For Server
         assert!(header.parse_header_line(b"Server:xxx.yyy.zzz").is_ok());
         assert!(header.parse_header_line(b"Server:   xxx.yyy.zzz").is_ok());
@@ -763,12 +809,62 @@ mod tests {
         assert!(header.parse_header_line(b"Expect:100-continue").is_ok());
         assert!(header.parse_header_line(b"Expect:    100-continue").is_ok());
 
-        // Test that custom headers' names and values are trimmed before being stored
-        // inside the HashMap.
+        // Custom header values are trimmed before being stored in the HashMap.
         assert!(header.parse_header_line(b"Foo:bar").is_ok());
         assert_eq!(header.custom_entries().get("Foo").unwrap(), "bar");
-        assert!(header.parse_header_line(b"  Bar  :  foo  ").is_ok());
+        assert!(header.parse_header_line(b"Bar:  foo  ").is_ok());
         assert_eq!(header.custom_entries().get("Bar").unwrap(), "foo");
+        // Only SP and HTAB are trimmed; other whitespace belongs to the value.
+        assert!(header.parse_header_line(b"Baz:\t foo \t").is_ok());
+        assert_eq!(header.custom_entries().get("Baz").unwrap(), "foo");
+        assert!(header
+            .parse_header_line("Qux:\u{a0}foo\u{a0}".as_bytes())
+            .is_ok());
+        assert_eq!(
+            header.custom_entries().get("Qux").unwrap(),
+            "\u{a0}foo\u{a0}"
+        );
+        assert_eq!(
+            header.parse_header_line("Expect:\u{a0}100-continue".as_bytes()),
+            Err(RequestError::HeaderError(
+                HttpHeaderError::UnsupportedValue(
+                    "Expect".to_string(),
+                    "\u{a0}100-continue".to_string()
+                )
+            ))
+        );
+        // NBSP is not optional whitespace, so these media types no longer match.
+        assert_eq!(
+            header.parse_header_line("Content-Type:\u{a0}application/json".as_bytes()),
+            Err(RequestError::HeaderError(
+                HttpHeaderError::UnsupportedValue(
+                    "Content-Type".to_string(),
+                    "\u{a0}application/json".to_string()
+                )
+            ))
+        );
+        assert_eq!(header.accept(), MediaType::ApplicationJson);
+        assert_eq!(
+            header.parse_header_line("Accept:\u{a0}text/plain".as_bytes()),
+            Err(RequestError::HeaderError(
+                HttpHeaderError::UnsupportedValue(
+                    "Accept".to_string(),
+                    "\u{a0}text/plain".to_string()
+                )
+            ))
+        );
+        assert_eq!(header.accept(), MediaType::ApplicationJson);
+        // Accept-Encoding list members are trimmed of SP and HTAB only, too.
+        assert!(header
+            .parse_header_line("Accept-Encoding:\u{a0}identity;q=0".as_bytes())
+            .is_ok());
+        assert_eq!(
+            header.parse_header_line(b"Accept-Encoding: deflate,\tidentity;q=0"),
+            Err(RequestError::HeaderError(HttpHeaderError::InvalidValue(
+                "Accept-Encoding".to_string(),
+                "\tidentity;q=0".to_string()
+            )))
+        );
     }
 
     #[test]
