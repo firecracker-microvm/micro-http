@@ -163,11 +163,13 @@ pub struct Request {
 impl Request {
     /// Parses exactly one complete HTTP request from a byte slice.
     ///
+    /// A body is accepted on every method, GET and DELETE included. A caller that expects
+    /// none has to check [`Request::body`] itself.
+    ///
     /// # Errors
     /// Returns [`RequestError::InvalidRequest`] for an incomplete request, trailing bytes
-    /// (even after a bodyless request), a body on GET or DELETE, or a slice whose length
-    /// reaches `max_len`. Malformed requests return the error from
-    /// [`RequestParser::parse_complete`].
+    /// (even after a bodyless request), or a slice whose length reaches `max_len`.
+    /// Malformed requests return the error from [`RequestParser::parse_complete`].
     ///
     /// # Examples
     ///
@@ -186,11 +188,7 @@ impl Request {
             }
         }
 
-        let request = RequestParser::parse_complete(byte_stream)?;
-        if request.body.is_some() && matches!(request.method(), Method::Get | Method::Delete) {
-            return Err(RequestError::InvalidRequest);
-        }
-        Ok(request)
+        RequestParser::parse_complete(byte_stream)
     }
 
     /// Returns the `Uri` from the parsed `Request`.
@@ -393,23 +391,21 @@ mod tests {
             RequestError::InvalidRequest
         );
 
-        // Test for invalid Request (`GET` requests should have no body).
+        // A `GET` request may carry a body.
         let request_bytes = b"GET /machine-config HTTP/1.1\r\n\
                                         Content-Length: 13\r\n\
                                         Content-Type: application/json\r\n\r\nwhatever body";
-        assert_eq!(
-            Request::try_from(request_bytes, None).unwrap_err(),
-            RequestError::InvalidRequest
-        );
+        let request = Request::try_from(request_bytes, None).unwrap();
+        assert_eq!(request.method(), Method::Get);
+        assert_eq!(request.body.unwrap().raw(), b"whatever body");
 
-        // Test for invalid Request (`DELETE` requests should have no body).
+        // A `DELETE` request may carry a body.
         let request_bytes = b"DELETE /machine-config HTTP/1.1\r\n\
                                         Content-Length: 13\r\n\
                                         Content-Type: application/json\r\n\r\nwhatever body";
-        assert_eq!(
-            Request::try_from(request_bytes, None).unwrap_err(),
-            RequestError::InvalidRequest
-        );
+        let request = Request::try_from(request_bytes, None).unwrap();
+        assert_eq!(request.method(), Method::Delete);
+        assert_eq!(request.body.unwrap().raw(), b"whatever body");
 
         // Test for request larger than maximum len provided.
         let request_bytes = b"GET http://localhost/home HTTP/1.0\r\n\
