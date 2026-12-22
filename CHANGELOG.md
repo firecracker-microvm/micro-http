@@ -33,6 +33,9 @@
   override `Write::write_vectored` and so relies on its default, the body is
   now accepted no sooner than on the call after the one that completes the
   status line and the headers.
+- Ignore empty lines before a request line, including a bare LF, such as the
+  line ending that some clients send after a body. They used to make the next
+  request fail.
 - After a request fails to parse, `HttpConnection` reads no more requests:
   `try_read` returns `ConnectionClosed` from then on. It also drops the file
   descriptors that it has received. It used to go on parsing what followed the
