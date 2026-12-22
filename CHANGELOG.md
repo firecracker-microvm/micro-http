@@ -48,7 +48,9 @@
   parse error. Users that restrict system calls, for example with seccomp, must
   allow it.
 - `Request::try_from` rejects trailing bytes even after a request without a
-  body, and can return a different error for malformed input.
+  body, and can return a different error for malformed input. It now accepts a
+  body on GET and DELETE, as `HttpConnection` already did: a caller that takes
+  no body on those methods must check for one itself.
 - Reject requests that contain any of the following:
   - a `Transfer-Encoding` header, including `chunked` and `identity`
   - a repeated `Content-Length`, or one that is not only digits
