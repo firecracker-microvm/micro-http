@@ -214,18 +214,16 @@ impl Headers {
                                 entry[1].to_string(),
                             ),
                         )),
-                        Header::Expect => match value {
-                            "100-continue" => {
-                                self.expect = true;
-                                Ok(())
-                            }
-                            _ => Err(RequestError::HeaderError(
-                                HttpHeaderError::UnsupportedValue(
-                                    entry[0].to_string(),
-                                    entry[1].to_string(),
-                                ),
-                            )),
-                        },
+                        Header::Expect if value.eq_ignore_ascii_case("100-continue") => {
+                            self.expect = true;
+                            Ok(())
+                        }
+                        Header::Expect => Err(RequestError::HeaderError(
+                            HttpHeaderError::UnsupportedValue(
+                                entry[0].to_string(),
+                                entry[1].to_string(),
+                            ),
+                        )),
                         Header::Server => Ok(()),
                         Header::AcceptEncoding => Encoding::check_field_value(value),
                     }
@@ -726,6 +724,13 @@ mod tests {
         // Test valid expect.
         assert!(header.parse_header_line(b"Expect: 100-continue").is_ok());
         assert!(header.expect());
+
+        // The expectation is case-insensitive.
+        let mut mixed_case = Headers::default();
+        assert!(mixed_case
+            .parse_header_line(b"Expect: 100-Continue")
+            .is_ok());
+        assert!(mixed_case.expect());
 
         // Test valid media type.
         assert!(header
