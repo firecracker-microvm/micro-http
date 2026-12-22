@@ -42,6 +42,11 @@ impl Uri {
         if bytes.is_empty() {
             return Err(RequestError::InvalidUri("Empty URI not allowed."));
         }
+        if bytes.iter().any(u8::is_ascii_control) {
+            return Err(RequestError::InvalidUri(
+                "Control characters are not allowed.",
+            ));
+        }
         let utf8_slice =
             from_utf8(bytes).map_err(|_| RequestError::InvalidUri("Cannot parse URI as UTF-8."))?;
         Ok(Self::new(utf8_slice))
@@ -315,6 +320,16 @@ mod tests {
             RequestLine::try_from(request_line).unwrap_err(),
             RequestError::InvalidUri("Empty URI not allowed.")
         );
+        for request_line in [
+            b"GET /a\x00b HTTP/1.1",
+            b"GET /a\tb HTTP/1.1",
+            b"GET /a\x7fb HTTP/1.1",
+        ] {
+            assert_eq!(
+                RequestLine::try_from(request_line).unwrap_err(),
+                RequestError::InvalidUri("Control characters are not allowed.")
+            );
+        }
 
         // Test for invalid HTTP version.
         let request_line = b"GET http://localhost/home HTTP/2.0";
