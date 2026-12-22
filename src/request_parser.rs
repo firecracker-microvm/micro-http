@@ -82,9 +82,9 @@ impl RequestParser {
     ///
     /// Returns the consumed byte count and at most one completed request. Never
     /// consumes bytes beyond that request. After returning a request, the parser
-    /// is ready for the next one. An incomplete trailing line is not consumed;
-    /// complete lines and partial bodies can be consumed without completing a
-    /// request.
+    /// is ready for the next one. Empty lines before a request are consumed and
+    /// ignored. An incomplete trailing line is not consumed; complete lines and
+    /// partial bodies can be consumed without completing a request.
     ///
     /// # Errors
     /// Returns [`RequestError`] if the request is malformed or its declared body
@@ -103,6 +103,11 @@ impl RequestParser {
             // request leaves the parser idle.
             self.state = match std::mem::replace(&mut self.state, ParserState::Failed) {
                 ParserState::Idle => {
+                    // Ignore empty lines before a request line, even if they end
+                    // in a bare LF (RFC 9112 section 2.2).
+                    while let [LF, tail @ ..] | [CR, LF, tail @ ..] = rest {
+                        rest = tail;
+                    }
                     let Some(line) = Self::take_line(&mut rest) else {
                         self.state = ParserState::Idle;
                         break None;
@@ -358,6 +363,23 @@ mod tests {
         .unwrap();
         assert_eq!(request.headers.accept(), crate::MediaType::PlainText);
         assert!(!request.headers.expect());
+    }
+
+    #[test]
+    fn test_empty_lines_before_request_line() {
+        let input = b"\r\n\nGET /a HTTP/1.1\r\n\r\n\nGET /b HTTP/1.1\r\n\r\n";
+        let mut parser = RequestParser::new();
+        let (first, request) = parser.parse(input).unwrap();
+        assert_eq!(request.unwrap().uri().get_abs_path(), "/a");
+        let (second, request) = parser.parse(&input[first..]).unwrap();
+        assert_eq!(request.unwrap().uri().get_abs_path(), "/b");
+        assert_eq!(first + second, input.len());
+
+        // No request has to follow, and a CR waits for its LF.
+        assert!(matches!(parser.parse(b"\n"), Ok((1, None))));
+        assert!(matches!(parser.parse(b"\r"), Ok((0, None))));
+        assert!(matches!(parser.parse(b"\r\n"), Ok((2, None))));
+        assert!(parser.is_idle());
     }
 
     #[test]
